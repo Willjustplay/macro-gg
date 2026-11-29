@@ -20,6 +20,10 @@
 
     <queries>
         <package android:name="app.prism.cloner" />
+        <package android:name="com.wjust.aiplugin" />
+        <intent>
+            <action android:name="com.wjust.aiplugin.ACTION_BIND_VISION_AI" />
+        </intent>
         <intent>
             <action android:name="app.prism.action.SWITCH_ACCOUNT" />
         </intent>

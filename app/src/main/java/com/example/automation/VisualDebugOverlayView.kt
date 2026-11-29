@@ -85,6 +85,7 @@ class VisualDebugOverlayView(context: Context) : View(context) {
             is VisualDebugEvent.ImageCheck -> if (event.found) 1700L else 1400L
             is VisualDebugEvent.OcrCheck -> 1800L
             is VisualDebugEvent.ColorCheck -> 1500L
+            is VisualDebugEvent.AiVerdict -> if (event.isErrorDiagnosis) 2600L else 1900L
         }
         events += TimedEvent(event, now, ttl)
         if (events.size > MAX_EVENTS) {
@@ -136,6 +137,7 @@ class VisualDebugOverlayView(context: Context) : View(context) {
                 is VisualDebugEvent.SwipePath -> drawSwipePath(canvas, ev, alpha)
                 is VisualDebugEvent.BannedBlocked -> drawBannedBlocked(canvas, ev, alpha)
                 is VisualDebugEvent.ColorCheck -> drawColorCheck(canvas, ev, alpha)
+                is VisualDebugEvent.AiVerdict -> drawAiVerdict(canvas, ev, alpha)
             }
         }
 
@@ -264,6 +266,31 @@ class VisualDebugOverlayView(context: Context) : View(context) {
         canvas.drawCircle(cx, cy, dp(10f), solidStrokePaint)
         val icon = if (ev.matched) "✓" else "✗"
         drawLabelPill(canvas, cx + dp(12f), cy - dp(6f), "$icon ${ev.actualHex} / ${ev.targetHex}", ringColor, alpha)
+    }
+
+    private fun drawAiVerdict(canvas: Canvas, ev: VisualDebugEvent.AiVerdict, alpha: Int) {
+        val color = when {
+            ev.isErrorDiagnosis -> Color.parseColor("#F59E0B")
+            ev.accepted -> Color.parseColor("#A855F7")
+            else -> Color.parseColor("#F43F5E")
+        }
+        val pct = (ev.score * 100f).toInt().coerceIn(0, 100)
+        val tag = when {
+            ev.isErrorDiagnosis -> "🤖 AI: ${ev.label}"
+            ev.accepted -> "🤖 AI ${ev.label} $pct%"
+            else -> "🤖 ✗ ${ev.label} $pct%"
+        }
+        fillPaint.color = withAlpha(color, (alpha * 0.16f).toInt())
+        canvas.drawRect(ev.left.toFloat(), ev.top.toFloat(), ev.right.toFloat(), ev.bottom.toFloat(), fillPaint)
+        if (ev.accepted) {
+            solidStrokePaint.color = withAlpha(color, alpha)
+            solidStrokePaint.strokeWidth = dp(2.6f)
+            canvas.drawRect(ev.left.toFloat(), ev.top.toFloat(), ev.right.toFloat(), ev.bottom.toFloat(), solidStrokePaint)
+        } else {
+            dashedStrokePaint.color = withAlpha(color, alpha)
+            canvas.drawRect(ev.left.toFloat(), ev.top.toFloat(), ev.right.toFloat(), ev.bottom.toFloat(), dashedStrokePaint)
+        }
+        drawLabelPill(canvas, ev.left.toFloat(), ev.top.toFloat() - dp(4f), tag, color, alpha)
     }
 
     private fun drawLabelPill(canvas: Canvas, rawX: Float, rawBottomY: Float, text: String, accentColor: Int, alpha: Int) {

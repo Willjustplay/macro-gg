@@ -277,6 +277,7 @@ enum class JumpMode(val label: String, val shortLabel: String, val description: 
 @Serializable
 enum class StuckRecoveryMode(val label: String) {
     RUN_WATCHDOG_ACTIONS("Jalankan Aksi Anti-Macet"),
+    AI_SMART_RECOVER("🤖 Pemulihan Pintar AI (Fallback Watchdog)"),
     RESTART_MACRO("Ulangi macro dari awal"),
     TAP_CENTER_AND_RESTART("Klik tengah layar lalu ulangi"),
     STOP_MACRO("Hentikan macro")
@@ -1298,6 +1299,8 @@ data class Macro(
     val remoteId: String = "",
     /** Per-action Telegram/Discord bot control settings keyed by [Action.id]. */
     val actionRemoteControls: Map<String, ActionRemoteControl> = emptyMap(),
+    /** Optional external Wjust Vision AI Plugin configuration (off by default). */
+    val aiConfig: AiPluginConfig = AiPluginConfig(),
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()
 )

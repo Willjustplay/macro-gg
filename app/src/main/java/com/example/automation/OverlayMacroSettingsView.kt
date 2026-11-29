@@ -790,6 +790,96 @@ class OverlayMacroSettingsView(
         }
         bodyContainer.addView(recRow)
 
+        // External Wjust Vision AI Plugin section
+        bodyContainer.addView(dividerLine())
+        val aiInstalled = VisionAiPluginClient.isInstalled(context)
+        val aiBox = LinearLayout(context).apply {
+            orientation = VERTICAL
+            setPadding(dp(8), dp(7), dp(8), dp(7))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#16132B"))
+                cornerRadius = dp(10).toFloat()
+                setStroke(dp(1), Color.parseColor(if (aiInstalled) "#A855F7" else "#475569"))
+            }
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(2)
+                bottomMargin = dp(6)
+            }
+        }
+        val aiHead = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        aiHead.addView(TextView(context).apply {
+            text = if (aiInstalled) "🤖 Plugin AI: Terpasang" else "🤖 Plugin AI: Belum Terpasang"
+            setTextColor(Color.parseColor(if (aiInstalled) "#D8B4FE" else "#94A3B8"))
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+        })
+        if (aiInstalled) {
+            aiHead.addView(makeSmallIconBtn("⚙ Plugin", "#7C3AED", marginEndDp = 0) {
+                VisionAiPluginClient.openPluginSettings(context)
+            })
+        }
+        aiBox.addView(aiHead)
+
+        var chosenAi = macro.aiConfig
+        val aiDetailCol = LinearLayout(context).apply {
+            orientation = VERTICAL
+            visibility = if (chosenAi.enabled) View.VISIBLE else View.GONE
+        }
+        val aiEnableCheck = CheckBox(context).apply {
+            text = "Aktifkan AI Vision pada macro ini"
+            isChecked = chosenAi.enabled
+            setTextColor(Color.WHITE)
+            textSize = 11.5f
+            setOnCheckedChangeListener { _, checked ->
+                chosenAi = chosenAi.copy(enabled = checked)
+                aiDetailCol.visibility = if (checked) View.VISIBLE else View.GONE
+            }
+        }
+        aiBox.addView(aiEnableCheck)
+        aiDetailCol.addView(CheckBox(context).apply {
+            text = "Penguat Deteksi Gambar (tahan glow/cahaya/skala)"
+            isChecked = chosenAi.enhanceImageDetection
+            setTextColor(Color.parseColor("#E2E8F0"))
+            textSize = 10.5f
+            setOnCheckedChangeListener { _, c -> chosenAi = chosenAi.copy(enhanceImageDetection = c) }
+        })
+        aiDetailCol.addView(CheckBox(context).apply {
+            text = "Guard Tombol Non-Aktif (tolak tombol abu-abu)"
+            isChecked = chosenAi.guardDisabledButtons
+            setTextColor(Color.parseColor("#E2E8F0"))
+            textSize = 10.5f
+            setOnCheckedChangeListener { _, c -> chosenAi = chosenAi.copy(guardDisabledButtons = c) }
+        })
+        aiDetailCol.addView(CheckBox(context).apply {
+            text = "Anti-Deadlock & Auto-Tutup Pop-up / Error"
+            isChecked = chosenAi.detectVisualDeadlock && chosenAi.autoRecoverErrors
+            setTextColor(Color.parseColor("#E2E8F0"))
+            textSize = 10.5f
+            setOnCheckedChangeListener { _, c ->
+                chosenAi = chosenAi.copy(detectVisualDeadlock = c, autoRecoverErrors = c)
+            }
+        })
+        aiDetailCol.addView(CheckBox(context).apply {
+            text = "Izinkan Cloud Vision BYOK saat stuck berat"
+            isChecked = chosenAi.cloudFallbackEnabled
+            setTextColor(Color.parseColor("#7DD3FC"))
+            textSize = 10.5f
+            setOnCheckedChangeListener { _, c -> chosenAi = chosenAi.copy(cloudFallbackEnabled = c) }
+        })
+        aiBox.addView(aiDetailCol)
+        if (!aiInstalled) {
+            aiBox.addView(TextView(context).apply {
+                text = "Instal Wjust-AI-Plugin.apk agar AI Vision & pack .wjai aktif tanpa membebani APK utama."
+                setTextColor(Color.parseColor("#94A3B8"))
+                textSize = 9.5f
+            })
+        }
+        bodyContainer.addView(aiBox)
+
         bodyContainer.addView(dividerLine())
         val showMarkersCheck = CheckBox(context).apply {
             text = "Tampilkan semua penanda titik di layar (Preview)"
@@ -828,7 +918,8 @@ class OverlayMacroSettingsView(
                 scaleMode = scaleHolders.getMode(),
                 humanizer = chosenHumanizer,
                 remoteControlEnabled = remoteEnableCheck.isChecked && cleanRemoteId.isNotEmpty(),
-                remoteId = cleanRemoteId
+                remoteId = cleanRemoteId,
+                aiConfig = chosenAi
             )
             macro = updated
             onUpdateMacro(updated)

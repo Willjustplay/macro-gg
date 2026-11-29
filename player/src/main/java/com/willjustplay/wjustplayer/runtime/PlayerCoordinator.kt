@@ -367,6 +367,7 @@ object PlayerCoordinator {
 
     fun macroNeedsScreenCapture(macro: Macro): Boolean =
         (macro.bannedGuardEnabled && macro.bannedImages.any { it.isNotBlank() }) ||
+            (macro.aiConfig.enabled && (macro.aiConfig.detectVisualDeadlock || macro.aiConfig.autoRecoverErrors) && PlayerVisionAiClient.isInstalled(appCtx)) ||
             (macro.accountSwitch.enabled &&
                 macro.accountSwitch.method != AccountSwitchMethod.CLONE_APP &&
                 macro.accountSwitch.method != AccountSwitchMethod.PRISM_ROOT) ||
@@ -971,6 +972,49 @@ object PlayerCoordinator {
                         _activeMacro.value = updated
                     }
                 }
+
+                override suspend fun pressBack(): Boolean = PlayerAccessibilityService.dispatchGlobalBack()
+
+                override fun currentForegroundPackage(): String = PlayerAccessibilityService.lastForegroundPackage
+
+                override fun isAiPluginAvailable(): Boolean = PlayerVisionAiClient.isInstalled(appCtx)
+
+                override suspend fun aiRefineImageMatch(
+                    frame: Frame,
+                    template: PreparedTemplate,
+                    candidates: List<com.example.data.AiMatchCandidate>,
+                    threshold: Double,
+                    config: com.example.data.AiPluginConfig
+                ): com.example.data.AiMatchVerdict? = PlayerVisionAiClient.refineImageMatch(
+                    context = appCtx,
+                    frame = frame,
+                    template = template,
+                    candidates = candidates,
+                    threshold = threshold,
+                    config = config,
+                    foregroundPackage = PlayerAccessibilityService.lastForegroundPackage
+                )
+
+                override suspend fun aiDiagnoseScreenError(
+                    frame: Frame,
+                    ocrBlocks: List<OcrBlock>,
+                    foregroundPackage: String,
+                    expectedPackage: String,
+                    actionLabel: String,
+                    unchangedFrames: Int,
+                    config: com.example.data.AiPluginConfig,
+                    allowCloud: Boolean
+                ): com.example.data.AiScreenDiagnosis? = PlayerVisionAiClient.diagnoseScreenError(
+                    context = appCtx,
+                    frame = frame,
+                    ocrBlocks = ocrBlocks,
+                    foregroundPackage = foregroundPackage,
+                    expectedPackage = expectedPackage,
+                    actionLabel = actionLabel,
+                    unchangedFrames = unchangedFrames,
+                    config = config,
+                    allowCloud = allowCloud
+                )
 
                 override fun log(level: LogLevel, message: String) {
                     PlayerSafeLogBus.logFromRunner(level, message)

@@ -184,6 +184,11 @@ object AutomationCoordinator {
         activeTestJob = null
     }
 
+    private val _lastAiDiagnosis = MutableStateFlow<com.example.data.AiScreenDiagnosis?>(null)
+    val lastAiDiagnosis: StateFlow<com.example.data.AiScreenDiagnosis?> = _lastAiDiagnosis.asStateFlow()
+
+    fun isAiPluginInstalled(): Boolean = VisionAiPluginClient.isInstalled(appCtx)
+
     fun toggleAfkBlackScreen(): Boolean {
         val next = !_afkBlackScreenActive.value
         _afkBlackScreenActive.value = next
@@ -894,6 +899,9 @@ object AutomationCoordinator {
         fun check(m: Macro): Boolean {
             if (!visited.add(m.id)) return false
             if (m.bannedGuardEnabled && m.bannedImages.any { it.isNotBlank() }) return true
+            if (m.aiConfig.enabled && (m.aiConfig.detectVisualDeadlock || m.aiConfig.autoRecoverErrors) && VisionAiPluginClient.isInstalled(appCtx)) {
+                return true
+            }
             val isNoOcrAccountMethod = m.accountSwitch.method == com.example.data.AccountSwitchMethod.CLONE_APP ||
                 m.accountSwitch.method == com.example.data.AccountSwitchMethod.PRISM_ROOT
             if (m.accountSwitch.enabled && !isNoOcrAccountMethod && m.accountSwitch.accounts.any { it.enabled }) return true
@@ -2127,6 +2135,53 @@ object AutomationCoordinator {
 
         override fun onOneShotRemoteActionConsumed(macroId: String, actionId: String) =
             onOneShotConsumedFn(macroId, actionId)
+
+        override suspend fun pressBack(): Boolean = MacroAccessibilityService.dispatchGlobalBack()
+
+        override fun currentForegroundPackage(): String = MacroAccessibilityService.lastForegroundPackage
+
+        override fun isAiPluginAvailable(): Boolean = VisionAiPluginClient.isInstalled(appCtx)
+
+        override suspend fun aiRefineImageMatch(
+            frame: Frame,
+            template: PreparedTemplate,
+            candidates: List<com.example.data.AiMatchCandidate>,
+            threshold: Double,
+            config: com.example.data.AiPluginConfig
+        ): com.example.data.AiMatchVerdict? = VisionAiPluginClient.refineImageMatch(
+            context = appCtx,
+            frame = frame,
+            template = template,
+            candidates = candidates,
+            threshold = threshold,
+            config = config,
+            foregroundPackage = MacroAccessibilityService.lastForegroundPackage
+        )
+
+        override suspend fun aiDiagnoseScreenError(
+            frame: Frame,
+            ocrBlocks: List<OcrBlock>,
+            foregroundPackage: String,
+            expectedPackage: String,
+            actionLabel: String,
+            unchangedFrames: Int,
+            config: com.example.data.AiPluginConfig,
+            allowCloud: Boolean
+        ): com.example.data.AiScreenDiagnosis? = VisionAiPluginClient.diagnoseScreenError(
+            context = appCtx,
+            frame = frame,
+            ocrBlocks = ocrBlocks,
+            foregroundPackage = foregroundPackage,
+            expectedPackage = expectedPackage,
+            actionLabel = actionLabel,
+            unchangedFrames = unchangedFrames,
+            config = config,
+            allowCloud = allowCloud
+        )
+
+        override fun onAiDiagnosis(diagnosis: com.example.data.AiScreenDiagnosis) {
+            _lastAiDiagnosis.value = diagnosis
+        }
 
         override fun log(level: LogLevel, message: String) = ExecutionLogBus.log(level, message)
         override fun nowMs(): Long = localStore?.effectiveNowMs() ?: System.currentTimeMillis()

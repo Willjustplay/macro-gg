@@ -1928,6 +1928,7 @@ private fun MacroSettingsSheet(
     }
     var scaleMode by remember(macro.id) { mutableStateOf(macro.scaleMode) }
     var humanizer by remember(macro.id) { mutableStateOf(macro.humanizer) }
+    var aiConfig by remember(macro.id) { mutableStateOf(macro.aiConfig) }
     var remoteControlEnabled by remember(macro.id) { mutableStateOf(macro.remoteControlEnabled) }
     var remoteId by remember(macro.id) { mutableStateOf(macro.remoteId) }
     val otherRemoteMacroIds = remember(allMacros, macro.id) {
@@ -2222,6 +2223,83 @@ private fun MacroSettingsSheet(
                 }
             }
 
+            HorizontalDivider()
+            val aiCtx = androidx.compose.ui.platform.LocalContext.current
+            val aiInstalled = remember { com.example.automation.VisionAiPluginClient.isInstalled(aiCtx) }
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = Color(0xFF16132B),
+                border = BorderStroke(1.dp, if (aiInstalled) Color(0xFFA855F7) else Color(0xFF475569))
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(
+                                "🤖 Plugin AI Vision (${if (aiInstalled) "Terpasang" else "Opsional"})",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFFD8B4FE)
+                            )
+                            Text(
+                                "Penguat gambar adaptif, guard tombol non-aktif, anti-deadlock & auto-tutup pop-up.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFFCBD5E1)
+                            )
+                        }
+                        Switch(
+                            checked = aiConfig.enabled,
+                            onCheckedChange = { aiConfig = aiConfig.copy(enabled = it) }
+                        )
+                    }
+                    if (aiConfig.enabled) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            FilterChip(
+                                selected = aiConfig.enhanceImageDetection,
+                                onClick = { aiConfig = aiConfig.copy(enhanceImageDetection = !aiConfig.enhanceImageDetection) },
+                                label = { Text("Penguat Gambar", style = MaterialTheme.typography.labelSmall) }
+                            )
+                            FilterChip(
+                                selected = aiConfig.guardDisabledButtons,
+                                onClick = { aiConfig = aiConfig.copy(guardDisabledButtons = !aiConfig.guardDisabledButtons) },
+                                label = { Text("Guard Disabled", style = MaterialTheme.typography.labelSmall) }
+                            )
+                            FilterChip(
+                                selected = aiConfig.detectVisualDeadlock,
+                                onClick = { aiConfig = aiConfig.copy(detectVisualDeadlock = !aiConfig.detectVisualDeadlock) },
+                                label = { Text("Anti-Deadlock", style = MaterialTheme.typography.labelSmall) }
+                            )
+                            FilterChip(
+                                selected = aiConfig.autoRecoverErrors,
+                                onClick = { aiConfig = aiConfig.copy(autoRecoverErrors = !aiConfig.autoRecoverErrors) },
+                                label = { Text("Auto-Pulih Error", style = MaterialTheme.typography.labelSmall) }
+                            )
+                            FilterChip(
+                                selected = aiConfig.cloudFallbackEnabled,
+                                onClick = { aiConfig = aiConfig.copy(cloudFallbackEnabled = !aiConfig.cloudFallbackEnabled) },
+                                label = { Text("Cloud BYOK", style = MaterialTheme.typography.labelSmall) }
+                            )
+                        }
+                    }
+                    if (aiInstalled) {
+                        OutlinedButton(
+                            onClick = { com.example.automation.VisionAiPluginClient.openPluginSettings(aiCtx) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("⚙ Kelola Pack .wjai & Cloud di Wjust-AI-Plugin")
+                        }
+                    }
+                }
+            }
+
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f)) { Text("Batal") }
                 Button(
@@ -2245,7 +2323,8 @@ private fun MacroSettingsSheet(
                                 scaleMode = scaleMode,
                                 humanizer = humanizer,
                                 remoteControlEnabled = remoteControlEnabled && sanitizedRemoteId.isNotEmpty(),
-                                remoteId = sanitizedRemoteId
+                                remoteId = sanitizedRemoteId,
+                                aiConfig = aiConfig
                             )
                         )
                     },

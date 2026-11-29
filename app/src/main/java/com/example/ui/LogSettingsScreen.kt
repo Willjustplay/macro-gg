@@ -277,6 +277,51 @@ fun SettingsPanel(
             }
         }
 
+        // External Wjust Vision AI Plugin card
+        val localCtx = androidx.compose.ui.platform.LocalContext.current
+        var aiStatus by remember { mutableStateOf(com.example.data.AiPluginStatus(installed = com.example.automation.VisionAiPluginClient.isInstalled(localCtx))) }
+        androidx.compose.runtime.LaunchedEffect(Unit) {
+            aiStatus = com.example.automation.VisionAiPluginClient.queryStatus(localCtx)
+        }
+        Card(
+            shape = RoundedCornerShape(14.dp),
+            colors = CardDefaults.cardColors(containerColor = Color(0xFF16132B))
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "🤖 Plugin Tambahan: Wjust Vision AI",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = Color(0xFFD8B4FE)
+                )
+                Text(
+                    text = when {
+                        aiStatus.connected ->
+                            "✅ Terpasang & Terhubung (v${aiStatus.pluginVersion}) • ${aiStatus.loadedPacks.size} pack .wjai aktif" +
+                                if (aiStatus.cloudConfigured) " • Cloud: ${aiStatus.cloudProvider}" else " • 100% Offline"
+                        aiStatus.installed ->
+                            "🟡 Wjust-AI-Plugin terpasang (siap dipakai saat macro berjalan)"
+                        else ->
+                            "⚪ Belum terpasang. Instal Wjust-AI-Plugin.apk (file plugin terpisah) untuk Penguat Deteksi Gambar AI, Guard Tombol Non-Aktif, Anti-Deadlock, Auto-Tutup Pop-up, & Pack .wjai."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color(0xFFCBD5E1)
+                )
+                if (aiStatus.installed) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { com.example.automation.VisionAiPluginClient.openPluginSettings(localCtx) },
+                            modifier = Modifier.weight(1f)
+                        ) { Text("⚙ Pengaturan Plugin AI") }
+                        OutlinedButton(
+                            onClick = { com.example.automation.VisionAiPluginClient.openImportPack(localCtx) },
+                            modifier = Modifier.weight(1f)
+                        ) { Text("📥 Import .wjai") }
+                    }
+                }
+            }
+        }
+
         Spacer(Modifier.height(16.dp))
     }
 }

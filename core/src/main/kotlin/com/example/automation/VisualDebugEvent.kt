@@ -63,4 +63,15 @@ sealed class VisualDebugEvent {
         val actualHex: String,
         val targetHex: String
     ) : VisualDebugEvent()
+
+    data class AiVerdict(
+        val label: String,
+        val accepted: Boolean,
+        val score: Float,
+        val left: Int,
+        val top: Int,
+        val right: Int,
+        val bottom: Int,
+        val isErrorDiagnosis: Boolean = false
+    ) : VisualDebugEvent()
 }

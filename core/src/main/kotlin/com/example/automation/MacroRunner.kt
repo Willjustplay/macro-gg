@@ -9,6 +9,12 @@ import com.example.data.AccountSwitchMethod
 import com.example.data.AccountTriggerMode
 import com.example.data.Action
 import com.example.data.ActionRemoteControl
+import com.example.data.AiErrorType
+import com.example.data.AiMatchCandidate
+import com.example.data.AiMatchVerdict
+import com.example.data.AiPluginConfig
+import com.example.data.AiRecoveryKind
+import com.example.data.AiScreenDiagnosis
 import com.example.data.BannedImageMode
 import com.example.data.RemoteActionMode
 import com.example.data.BranchConditionType
@@ -72,6 +78,7 @@ import com.example.vision.OcrBlock
 import com.example.vision.PreparedTemplate
 import com.example.vision.TemplateMatcher
 import com.example.vision.TextConditionEvaluator
+import com.example.vision.VisionAiHash
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
@@ -99,6 +106,10 @@ interface MacroRuntime {
     ): Boolean = swipe(x1, y1, x2, y2, durationMs)
     suspend fun zoom(cx: Int, cy: Int, zoomIn: Boolean, distancePx: Int, durationMs: Long): Boolean = true
     suspend fun playRecordedGesture(gesture: RecordedGesture, speed: Float): Boolean
+    /** Dispatches a single Android Back button press (used by AI popup/dialog recovery). */
+    suspend fun pressBack(): Boolean = false
+    /** Returns the last known foreground package name (used by AI crash-to-home detection). */
+    fun currentForegroundPackage(): String = ""
     suspend fun exitApp(mode: ExitAppMode, packageName: String = ""): Boolean = true
     suspend fun exitApp(
         mode: ExitAppMode,
@@ -153,6 +164,29 @@ interface MacroRuntime {
         loadMacro(macro.id)?.actionRemoteControls?.get(actionId) ?: macro.actionRemoteControls[actionId]
     /** Called when a [RemoteActionMode.ONE_SHOT] action is triggered so live state & storage immediately reset to OFF. */
     fun onOneShotRemoteActionConsumed(macroId: String, actionId: String) {}
+    /** Returns true when the external Wjust Vision AI Plugin APK is installed and ready. */
+    fun isAiPluginAvailable(): Boolean = false
+    /** Tier 2 AI image match verification / refinement over Top-K NCC candidates. */
+    suspend fun aiRefineImageMatch(
+        frame: Frame,
+        template: PreparedTemplate,
+        candidates: List<AiMatchCandidate>,
+        threshold: Double,
+        config: AiPluginConfig
+    ): AiMatchVerdict? = null
+    /** Tier 2/3 AI screen anomaly, popup, deadlock, network, and crash diagnosis. */
+    suspend fun aiDiagnoseScreenError(
+        frame: Frame,
+        ocrBlocks: List<OcrBlock>,
+        foregroundPackage: String,
+        expectedPackage: String,
+        actionLabel: String,
+        unchangedFrames: Int,
+        config: AiPluginConfig,
+        allowCloud: Boolean
+    ): AiScreenDiagnosis? = null
+    /** Notifies host UI/Overlay when the AI Plugin emits a non-trivial screen diagnosis. */
+    fun onAiDiagnosis(diagnosis: AiScreenDiagnosis) {}
     fun log(level: LogLevel, message: String)
     fun nowMs(): Long = System.currentTimeMillis()
 }
@@ -232,6 +266,14 @@ class MacroRunner(
     /** True while executing a single-action dry-run test from the Overlay Action Tester. */
     private var singleActionDryRun: Boolean = false
     private var lastDryRunBranchNote: String = ""
+    /** External Wjust Vision AI Plugin runtime trackers (deadlock dHash, crash package, diagnosis). */
+    private var lastActionDHash: Long = 0L
+    private var hasActionDHash: Boolean = false
+    private var unchangedActionStreak: Int = 0
+    private var solidFreezeStreak: Int = 0
+    private var lastAiErrorCheckMs: Long = 0L
+    private var lastKnownGamePackage: String = ""
+    private var lastTestAiDiagnosis: AiScreenDiagnosis? = null
 
     /**
      * Executes or validates a single [action] inside [macro] using the exact same resolution scaling,
@@ -270,6 +312,10 @@ class MacroRunner(
         rootLoopNumber = 1
         sessionActionsCounter = 0
         lastDryRunBranchNote = ""
+        lastTestAiDiagnosis = null
+        hasActionDHash = false
+        unchangedActionStreak = 0
+        solidFreezeStreak = 0
         sessionVariables.clear()
         sessionVariables.putAll(initialVariables)
         accountVariables.clear()
@@ -599,13 +645,26 @@ class MacroRunner(
             else -> capture.lastImportantMessage().ifBlank { "Aksi '$kindLabel' gagal dijalankan." }
         }
 
+        val aiDiag = lastTestAiDiagnosis
+        val finalHeadline = if (!success && aiDiag != null && aiDiag.hasIssue) {
+            "$headline • 🤖 AI: ${aiDiag.headline}"
+        } else {
+            headline
+        }
+        val baseDetails = capture.recentSummary()
+        val finalDetails = if (aiDiag != null && aiDiag.hasIssue && aiDiag.details.isNotBlank()) {
+            listOf(baseDetails, "🤖 ${aiDiag.errorType.label}: ${aiDiag.details}").filter { it.isNotBlank() }.joinToString("\n")
+        } else {
+            baseDetails
+        }
+
         return ActionTestResult(
             actionId = action.id,
             actionKindLabel = kindLabel,
             dryRun = dryRun,
             success = success,
-            headline = headline,
-            details = capture.recentSummary(),
+            headline = finalHeadline,
+            details = finalDetails,
             elapsedMs = elapsed
         )
     }
@@ -947,6 +1006,53 @@ class MacroRunner(
                     else -> null
                 }
             }
+            StuckRecoveryMode.AI_SMART_RECOVER -> {
+                val frame = runtime.captureFrame()
+                val diag = if (frame != null && runtime.isAiPluginAvailable()) {
+                    diagnoseScreenWithAi(
+                        frame = frame,
+                        macro = watchdog,
+                        actionLabel = "Watchdog Macet > ${sec}d",
+                        unchangedFrames = unchangedActionStreak.coerceAtLeast(3),
+                        allowCloud = watchdog.aiConfig.cloudFallbackEnabled
+                    )
+                } else null
+
+                if (diag != null && diag.hasIssue && diag.recovery.kind != AiRecoveryKind.NONE) {
+                    inStuckRecovery = true
+                    try {
+                        executeAiRecoveryAction(diag, watchdog)
+                    } finally {
+                        inStuckRecovery = false
+                        lastProgressMs = runtime.nowMs()
+                    }
+                    if (runtime.isStopped()) FlowControl.STOP_MACRO
+                    else if (watchdog.stuckRestartAfter) restartSignal
+                    else null
+                } else if (watchdog.stuckActions.isNotEmpty()) {
+                    inStuckRecovery = true
+                    val savedJump = pendingJump
+                    pendingJump = null
+                    val recFlow = try {
+                        runtime.log(LogLevel.WARN, "🤖 AI tidak menemukan pola error khusus — fallback ke ${watchdog.stuckActions.size} aksi Anti-Macet...")
+                        executeList(watchdog.stuckActions, watchdog, startedAt, maxDurationMs, depth = 0, isRootList = true)
+                    } finally {
+                        pendingJump = savedJump
+                        inStuckRecovery = false
+                        lastProgressMs = runtime.nowMs()
+                    }
+                    when {
+                        runtime.isStopped() || recFlow == FlowControl.STOP_MACRO -> FlowControl.STOP_MACRO
+                        recFlow == FlowControl.SWITCH_TO_ACTIVE_MACRO -> FlowControl.SWITCH_TO_ACTIVE_MACRO
+                        recFlow == FlowControl.FINISH_TO_ACTIVE_RESTART -> restartSignal
+                        recFlow == FlowControl.RESTART_MACRO || recFlow == FlowControl.RESTART_ROOT -> restartSignal
+                        watchdog.stuckRestartAfter -> restartSignal
+                        else -> null
+                    }
+                } else {
+                    restartSignal
+                }
+            }
             StuckRecoveryMode.RESTART_MACRO -> restartSignal
             StuckRecoveryMode.TAP_CENTER_AND_RESTART -> {
                 runtime.click(runtime.screenWidth / 2, runtime.screenHeight / 2, 50L)
@@ -955,6 +1061,192 @@ class MacroRunner(
                 restartSignal
             }
             StuckRecoveryMode.STOP_MACRO -> FlowControl.STOP_MACRO
+        }
+    }
+
+    private fun rememberGamePackage(pkg: String) {
+        val clean = pkg.trim()
+        if (clean.isBlank()) return
+        if (clean in com.example.data.VisionAiProtocol.ALLOWED_HOST_PACKAGES ||
+            clean == com.example.data.VisionAiProtocol.PLUGIN_PACKAGE ||
+            clean == "com.android.systemui" ||
+            clean.contains("launcher", ignoreCase = true)
+        ) return
+        lastKnownGamePackage = clean
+    }
+
+    private suspend fun diagnoseScreenWithAi(
+        frame: Frame,
+        macro: Macro,
+        actionLabel: String,
+        unchangedFrames: Int = 0,
+        allowCloud: Boolean = false
+    ): AiScreenDiagnosis? {
+        if (!runtime.isAiPluginAvailable()) return null
+        val fg = runtime.currentForegroundPackage()
+        rememberGamePackage(fg)
+        val expected = lastKnownGamePackage.ifBlank {
+            currentAccount?.prismTargetPackage?.takeIf { it.isNotBlank() }
+                ?: currentAccount?.packageName?.takeIf { it.isNotBlank() }
+                ?: ""
+        }
+        val ocrBlocks = runCatching { runtime.recognizeText(null, enhanced = false) }.getOrDefault(emptyList())
+        val diag = runCatching {
+            runtime.aiDiagnoseScreenError(
+                frame = frame,
+                ocrBlocks = ocrBlocks,
+                foregroundPackage = fg,
+                expectedPackage = expected,
+                actionLabel = actionLabel,
+                unchangedFrames = unchangedFrames,
+                config = macro.aiConfig,
+                allowCloud = allowCloud
+            )
+        }.getOrNull() ?: return null
+
+        if (diag.hasIssue) {
+            runtime.onAiDiagnosis(diag)
+            val srcTag = if (diag.fromCloud) " [Cloud]" else ""
+            runtime.log(
+                LogLevel.WARN,
+                "🤖 AI Diagnosis$srcTag (${diag.errorType.label} ${(diag.confidence * 100).toInt()}%): ${diag.headline}"
+            )
+            if (runtime.isVisualDebugEnabled()) {
+                val r = diag.recovery
+                val boxL = if (r.kind == AiRecoveryKind.CLICK_POINT) (r.x - 36).coerceAtLeast(0) else 24
+                val boxT = if (r.kind == AiRecoveryKind.CLICK_POINT) (r.y - 36).coerceAtLeast(0) else 120
+                val boxR = if (r.kind == AiRecoveryKind.CLICK_POINT) (r.x + 36).coerceAtMost(runtime.screenWidth) else (runtime.screenWidth - 24).coerceAtLeast(100)
+                val boxB = if (r.kind == AiRecoveryKind.CLICK_POINT) (r.y + 36).coerceAtMost(runtime.screenHeight) else 210
+                runtime.onVisualDebug(
+                    VisualDebugEvent.AiVerdict(
+                        label = diag.headline.take(36),
+                        accepted = false,
+                        score = diag.confidence,
+                        left = boxL,
+                        top = boxT,
+                        right = boxR,
+                        bottom = boxB,
+                        isErrorDiagnosis = true
+                    )
+                )
+            }
+        }
+        return diag
+    }
+
+    /** Executes an AI-recommended recovery action safely (all clicks still pass through Banned Image Guard). */
+    private suspend fun executeAiRecoveryAction(diag: AiScreenDiagnosis, macro: Macro): Boolean {
+        val rec = diag.recovery
+        return when (rec.kind) {
+            AiRecoveryKind.NONE -> false
+            AiRecoveryKind.CLICK_POINT -> {
+                val tx = rec.x.coerceIn(1, (runtime.screenWidth - 1).coerceAtLeast(1))
+                val ty = rec.y.coerceIn(1, (runtime.screenHeight - 1).coerceAtLeast(1))
+                runtime.log(LogLevel.ACTION, "🤖 AI Pemulihan: klik '${rec.label.ifBlank { "tutup/lanjut" }}' di ($tx,$ty)")
+                val ok = guardedClick(macro, tx, ty, 70L, label = "🤖 AI ${rec.label}")
+                if (ok) {
+                    runtime.onActionExecuted()
+                    markProgress()
+                    if (rec.waitMs > 0L) runtime.sleep(rec.waitMs.coerceAtMost(10_000L))
+                }
+                ok
+            }
+            AiRecoveryKind.PRESS_BACK -> {
+                runtime.log(LogLevel.ACTION, "🤖 AI Pemulihan: tekan tombol Back (${rec.label.ifBlank { "tutup dialog" }})")
+                val ok = runtime.pressBack()
+                if (ok) {
+                    runtime.onActionExecuted()
+                    markProgress()
+                    if (rec.waitMs > 0L) runtime.sleep(rec.waitMs.coerceAtMost(5_000L))
+                }
+                ok
+            }
+            AiRecoveryKind.WAIT_RETRY -> {
+                val wait = rec.waitMs.coerceIn(500L, 30_000L)
+                runtime.log(LogLevel.INFO, "🤖 AI Pemulihan: tunggu ${wait}ms (${rec.label.ifBlank { "menunggu pemulihan" }})")
+                runtime.sleep(wait)
+                true
+            }
+            AiRecoveryKind.RELAUNCH_APP -> {
+                val pkg = lastKnownGamePackage.ifBlank {
+                    currentAccount?.packageName.orEmpty()
+                }
+                if (pkg.isBlank()) {
+                    runtime.log(LogLevel.WARN, "🤖 AI Pemulihan: paket target tidak diketahui untuk dibuka ulang.")
+                    false
+                } else {
+                    runtime.log(LogLevel.ACTION, "🤖 AI Pemulihan: membuka ulang '$pkg'")
+                    val ok = runtime.launchApp(pkg, freshStart = false)
+                    if (ok) {
+                        runtime.onActionExecuted()
+                        markProgress()
+                        runtime.sleep(rec.waitMs.coerceIn(1000L, 8000L))
+                    }
+                    ok
+                }
+            }
+            AiRecoveryKind.FORCE_STOP_AND_RELAUNCH -> {
+                val pkg = lastKnownGamePackage.ifBlank {
+                    currentAccount?.packageName.orEmpty()
+                }
+                if (pkg.isBlank()) {
+                    runtime.log(LogLevel.WARN, "🤖 AI Pemulihan: paket target tidak diketahui untuk restart paksa.")
+                    false
+                } else {
+                    runtime.log(LogLevel.ACTION, "🤖 AI Pemulihan: force-stop & buka ulang '$pkg'")
+                    runtime.exitApp(ExitAppMode.FORCE_STOP_APP, pkg, RecentsSwipeDirection.AUTO, true)
+                    runtime.sleep(600L)
+                    val ok = runtime.launchApp(pkg, freshStart = true)
+                    if (ok) {
+                        runtime.onActionExecuted()
+                        markProgress()
+                        runtime.sleep(rec.waitMs.coerceIn(1500L, 10_000L))
+                    }
+                    ok
+                }
+            }
+        }
+    }
+
+    /** Fast 64-bit dHash check after interactive gestures to catch visual deadlocks / screen freezes early. */
+    private suspend fun observePostGestureVisualDeadlock(macro: Macro, actionLabel: String) {
+        if (singleActionDryRun || inStuckRecovery) return
+        val cfg = macro.aiConfig
+        if (!cfg.enabled || !cfg.detectVisualDeadlock || !runtime.isAiPluginAvailable()) return
+        val frame = runtime.captureFrame() ?: return
+        val curHash = VisionAiHash.dHash64(frame)
+        val isSolid = VisionAiHash.isSolidFreezeScreen(frame)
+        if (isSolid) {
+            solidFreezeStreak++
+        } else {
+            solidFreezeStreak = 0
+        }
+        if (hasActionDHash && VisionAiHash.hammingDistance(curHash, lastActionDHash) <= 2) {
+            unchangedActionStreak++
+        } else {
+            unchangedActionStreak = 0
+        }
+        lastActionDHash = curHash
+        hasActionDHash = true
+
+        val limit = cfg.deadlockRepeatThreshold.coerceIn(2, 20)
+        val now = runtime.nowMs()
+        if ((unchangedActionStreak >= limit || solidFreezeStreak >= 2) && now - lastAiErrorCheckMs >= 2500L) {
+            val streak = max(unchangedActionStreak, solidFreezeStreak)
+            lastAiErrorCheckMs = now
+            unchangedActionStreak = 0
+            solidFreezeStreak = 0
+            runtime.log(LogLevel.WARN, "🤖 AI Deadlock Detector: layar tidak berubah ($streak× berturut-turut) setelah '$actionLabel' — menganalisis...")
+            val diag = diagnoseScreenWithAi(
+                frame = frame,
+                macro = macro,
+                actionLabel = actionLabel,
+                unchangedFrames = streak,
+                allowCloud = cfg.cloudFallbackEnabled
+            )
+            if (diag != null && diag.hasIssue && cfg.autoRecoverErrors) {
+                executeAiRecoveryAction(diag, macro)
+            }
         }
     }
 
@@ -1167,6 +1459,7 @@ class MacroRunner(
                         if (intv > 0L) runtime.sleep(intv)
                     }
                 }
+                observePostGestureVisualDeadlock(macro, "Klik")
                 FlowControl.NEXT
             }
 
@@ -1177,6 +1470,7 @@ class MacroRunner(
                     runtime.onActionExecuted()
                     markProgress()
                 }
+                observePostGestureVisualDeadlock(macro, "Tahan")
                 FlowControl.NEXT
             }
 
@@ -1187,6 +1481,7 @@ class MacroRunner(
                     runtime.onActionExecuted()
                     markProgress()
                 }
+                observePostGestureVisualDeadlock(macro, "Swipe")
                 FlowControl.NEXT
             }
 
@@ -1199,6 +1494,7 @@ class MacroRunner(
                     runtime.onActionExecuted()
                     markProgress()
                 }
+                observePostGestureVisualDeadlock(macro, label)
                 FlowControl.NEXT
             }
 
@@ -1230,6 +1526,7 @@ class MacroRunner(
                 val label = action.appLabel.ifBlank { action.packageName }
                 runtime.log(LogLevel.ACTION, "Masuk Aplikasi: '$label'" + if (action.freshStart) " (fresh)" else "")
                 if (runtime.launchApp(action.packageName, action.freshStart)) {
+                    rememberGamePackage(action.packageName)
                     runtime.onActionExecuted()
                     markProgress()
                 }
@@ -1518,8 +1815,13 @@ class MacroRunner(
         var bestScore = 0.0
         var usedScale = 1.0
         var sawFrame = false
+        var lastCapturedFrame: Frame? = null
+        var lastScaledRegion: Region? = null
         var avoidedByBanCount = 0
         var lastBannedLabel = ""
+        var rejectedByAiDisabled = false
+        var aiDisabledReason = ""
+        var aiMatchedReason = ""
         var lastMultiScaleMs = Long.MIN_VALUE / 2
         var multiScaleCount = 0
 
@@ -1529,8 +1831,10 @@ class MacroRunner(
             val frame = runtime.captureFrame()
             if (frame != null) {
                 sawFrame = true
+                lastCapturedFrame = frame
                 val frameTransform = ResolutionScaler.forMacro(macro, frame.width, frame.height)
                 val scaledRegion = action.region?.let { frameTransform.scaleRegion(it) }
+                lastScaledRegion = scaledRegion
                 val tplKey = "${action.imageName}@${frame.width}x${frame.height}"
                 val macroKey = "${macro.id}@${frame.width}x${frame.height}"
 
@@ -1726,18 +2030,132 @@ class MacroRunner(
                         }
                     }
                 }
+                // Tier 1 -> AI Active-vs-Disabled Button Guard (rejects grayed-out / cooldown false positives)
+                if (matched != null &&
+                    macro.aiConfig.enabled &&
+                    macro.aiConfig.guardDisabledButtons &&
+                    runtime.isAiPluginAvailable()
+                ) {
+                    val m = matched
+                    val cand = listOf(
+                        AiMatchCandidate(
+                            x = m.x,
+                            y = m.y,
+                            width = m.width,
+                            height = m.height,
+                            nccScore = m.score,
+                            scale = usedScale
+                        )
+                    )
+                    val verdict = runCatching {
+                        runtime.aiRefineImageMatch(frame, template, cand, action.threshold.toDouble(), macro.aiConfig)
+                    }.getOrNull()
+                    if (verdict != null && verdict.isDisabledButton && !verdict.accepted) {
+                        rejectedByAiDisabled = true
+                        aiDisabledReason = verdict.reason.ifBlank { "tombol non-aktif/abu-abu" }
+                        if (runtime.isVisualDebugEnabled()) {
+                            runtime.onVisualDebug(
+                                VisualDebugEvent.AiVerdict(
+                                    label = "Non-Aktif: ${action.imageName.substringAfterLast('/').removeSuffix(".png")}",
+                                    accepted = false,
+                                    score = verdict.aiScore.toFloat(),
+                                    left = m.x,
+                                    top = m.y,
+                                    right = m.x + m.width,
+                                    bottom = m.y + m.height
+                                )
+                            )
+                        }
+                        runtime.log(LogLevel.IMAGE, "🤖 AI Guard menolak '${action.imageName}' di (${m.centerX},${m.centerY}): $aiDisabledReason")
+                        matched = null
+                    }
+                }
                 if (matched != null) break
             }
             if (runtime.nowMs() >= deadline) break
             runtime.sleep(120L)
         }
 
+        // Tier 2: External Wjust Vision AI Refiner when Tier 1 NCC missed threshold (glow, lighting, slight warp)
+        val aiFrame = lastCapturedFrame
+        if (matched == null &&
+            aiFrame != null &&
+            !rejectedByAiDisabled &&
+            macro.aiConfig.enabled &&
+            macro.aiConfig.enhanceImageDetection &&
+            runtime.isAiPluginAvailable()
+        ) {
+            val rLeft = lastScaledRegion?.left ?: 0
+            val rTop = lastScaledRegion?.top ?: 0
+            val rRight = lastScaledRegion?.right ?: aiFrame.width
+            val rBottom = lastScaledRegion?.bottom ?: aiFrame.height
+            val minCandScore = (action.threshold.toDouble() - 0.32).coerceIn(0.32, 0.72)
+            val rawCands = if (rRight - rLeft >= template.width && rBottom - rTop >= template.height) {
+                TemplateMatcher.findAll(
+                    frame = aiFrame,
+                    template = template,
+                    threshold = minCandScore,
+                    maxResults = 3,
+                    regionLeft = rLeft,
+                    regionTop = rTop,
+                    regionRight = rRight,
+                    regionBottom = rBottom
+                )
+            } else emptyList()
+
+            if (rawCands.isNotEmpty()) {
+                val aiCands = rawCands.map { c ->
+                    AiMatchCandidate(
+                        x = c.x,
+                        y = c.y,
+                        width = c.width,
+                        height = c.height,
+                        nccScore = c.score,
+                        scale = usedScale
+                    )
+                }
+                val verdict = runCatching {
+                    runtime.aiRefineImageMatch(aiFrame, template, aiCands, action.threshold.toDouble(), macro.aiConfig)
+                }.getOrNull()
+                if (verdict != null) {
+                    if (runtime.isVisualDebugEnabled()) {
+                        runtime.onVisualDebug(
+                            VisualDebugEvent.AiVerdict(
+                                label = action.imageName.substringAfterLast('/').removeSuffix(".png"),
+                                accepted = verdict.accepted,
+                                score = verdict.aiScore.toFloat(),
+                                left = verdict.bestX,
+                                top = verdict.bestY,
+                                right = verdict.bestX + verdict.width,
+                                bottom = verdict.bestY + verdict.height
+                            )
+                        )
+                    }
+                    if (verdict.accepted) {
+                        matched = MatchResult(
+                            x = verdict.bestX,
+                            y = verdict.bestY,
+                            width = verdict.width,
+                            height = verdict.height,
+                            score = verdict.aiScore
+                        )
+                        aiMatchedReason = verdict.reason
+                        if (verdict.aiScore > bestScore) bestScore = verdict.aiScore
+                    } else if (verdict.isDisabledButton) {
+                        rejectedByAiDisabled = true
+                        aiDisabledReason = verdict.reason.ifBlank { "tombol non-aktif/abu-abu" }
+                    }
+                }
+            }
+        }
+
         if (matched != null) {
             val pct = (matched.score * 100).toInt()
             val scaleSuffix = if (abs(usedScale - 1.0) >= 0.02) " (skala ${(usedScale * 100).toInt()}%)" else ""
-            runtime.log(LogLevel.IMAGE, "Ditemukan '${action.imageName}' di (${matched.centerX},${matched.centerY}) $pct%$scaleSuffix")
+            val aiSuffix = if (aiMatchedReason.isNotBlank()) " [🤖 AI: $aiMatchedReason]" else ""
+            runtime.log(LogLevel.IMAGE, "Ditemukan '${action.imageName}' di (${matched.centerX},${matched.centerY}) $pct%$scaleSuffix$aiSuffix")
             runtime.onMatchFound(matched, "${action.imageName} $pct%")
-            if (runtime.isVisualDebugEnabled()) {
+            if (runtime.isVisualDebugEnabled() && aiMatchedReason.isBlank()) {
                 val clickTransform = ResolutionScaler.forMacro(macro, runtime.screenWidth, runtime.screenHeight)
                 runtime.onVisualDebug(
                     VisualDebugEvent.ImageCheck(
@@ -1804,11 +2222,39 @@ class MacroRunner(
             }
             if (!sawFrame) {
                 runtime.log(LogLevel.WARN, "Deteksi '${action.imageName}' gagal: Tangkap Layar belum aktif / belum ada frame.")
+            } else if (rejectedByAiDisabled) {
+                runtime.log(LogLevel.IMAGE, "🤖 AI menolak '${action.imageName}' karena $aiDisabledReason.")
             } else if (avoidedByBanCount > 0) {
                 runtime.log(LogLevel.IMAGE, "⛔ Klik '${action.imageName}' dihindari karena gambar terlarang '$lastBannedLabel' terdeteksi.")
             } else {
                 runtime.log(LogLevel.IMAGE, "Gambar '${action.imageName}' belum cocok (maks $maxPct% < $reqPct%).")
             }
+
+            // Tier 2/3 AI Error & Popup Diagnosis on missing image
+            if (aiFrame != null &&
+                !inStuckRecovery &&
+                macro.aiConfig.enabled &&
+                macro.aiConfig.autoRecoverErrors &&
+                runtime.isAiPluginAvailable()
+            ) {
+                val nowMs = runtime.nowMs()
+                if (singleActionDryRun || nowMs - lastAiErrorCheckMs >= 1800L) {
+                    lastAiErrorCheckMs = nowMs
+                    val diag = diagnoseScreenWithAi(
+                        frame = aiFrame,
+                        macro = macro,
+                        actionLabel = "Cari Gambar '${action.imageName}'",
+                        allowCloud = !singleActionDryRun && macro.aiConfig.cloudFallbackEnabled
+                    )
+                    if (diag != null && diag.hasIssue) {
+                        lastTestAiDiagnosis = diag
+                        if (!singleActionDryRun && diag.recovery.kind != AiRecoveryKind.NONE) {
+                            executeAiRecoveryAction(diag, macro)
+                        }
+                    }
+                }
+            }
+
             return handleBranch(
                 action.elseActions, action.notFound, macro, startedAt, maxDurationMs, depth,
                 targetBranchId = action.notFoundBranchId
