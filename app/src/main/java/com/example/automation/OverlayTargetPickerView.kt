@@ -39,6 +39,7 @@ class OverlayTargetPickerView(
     initialY2: Int = initialY1,
     private val sampleColor: Boolean = false,
     initialHexColor: String? = null,
+    private val backgroundSnapshot: android.graphics.Bitmap? = null,
     private val pixelSampler: ((Int, Int) -> String?)? = null,
     private val onSave: (x1: Int, y1: Int, x2: Int, y2: Int, sampledHex: String?) -> Unit,
     private val onCancel: () -> Unit
@@ -272,13 +273,31 @@ class OverlayTargetPickerView(
         }
         private val arrowPath = Path()
 
+        private val bgDstRect = android.graphics.RectF()
+        private val previewFillPaint = Paint().apply {
+            style = Paint.Style.FILL
+            isAntiAlias = true
+        }
+        private val previewBorderPaint = Paint().apply {
+            color = Color.WHITE
+            style = Paint.Style.STROKE
+            strokeWidth = 2.5f * d
+            isAntiAlias = true
+        }
+
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             getLocationOnScreen(screenLoc)
             val offX = screenLoc[0].toFloat()
             val offY = screenLoc[1].toFloat()
 
-            canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), veilPaint)
+            val snap = backgroundSnapshot
+            if (snap != null && !snap.isRecycled) {
+                bgDstRect.set(0f, 0f, width.toFloat(), height.toFloat())
+                canvas.drawBitmap(snap, null, bgDstRect, null)
+            } else {
+                canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), veilPaint)
+            }
 
             val cx1 = ptX1 - offX
             val cy1 = ptY1 - offY
@@ -316,13 +335,24 @@ class OverlayTargetPickerView(
                 canvas.drawLine(0f, cy1, width.toFloat(), cy1, guidePaint)
                 canvas.drawLine(cx1, 0f, cx1, height.toFloat(), guidePaint)
 
-                // Outer halo + crisp ring + exact center pixel dot
+                // Outer halo + crisp ring + center target
                 val outerR = 26f * d
                 val ringR = 18f * d
-                canvas.drawCircle(cx1, cy1, outerR, haloPaint)
-                canvas.drawCircle(cx1, cy1, ringR, ringPaint)
-                canvas.drawCircle(cx1, cy1, 4f * d, innerDotPaint)
-                canvas.drawCircle(cx1, cy1, 4f * d, innerBorderPaint)
+                if (sampleColor) {
+                    // Hollow reticle so the exact sampled pixel underneath remains clearly visible
+                    canvas.drawCircle(cx1, cy1, ringR, ringPaint)
+                    canvas.drawCircle(cx1, cy1, 3.5f * d, innerBorderPaint)
+                    // Floating live color preview badge offset above the crosshair so the finger doesn't hide it
+                    val badgeY = if (cy1 > dp(90)) cy1 - dp(44) else cy1 + dp(44)
+                    previewFillPaint.color = parseColorSafe(sampledHex)
+                    canvas.drawCircle(cx1, badgeY, 13f * d, previewFillPaint)
+                    canvas.drawCircle(cx1, badgeY, 13f * d, previewBorderPaint)
+                } else {
+                    canvas.drawCircle(cx1, cy1, outerR, haloPaint)
+                    canvas.drawCircle(cx1, cy1, ringR, ringPaint)
+                    canvas.drawCircle(cx1, cy1, 4f * d, innerDotPaint)
+                    canvas.drawCircle(cx1, cy1, 4f * d, innerBorderPaint)
+                }
             }
         }
 

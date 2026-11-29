@@ -146,6 +146,7 @@ fun ActionEditorSheet(
     onLaunchCropForAction: (actionId: String) -> Unit,
     onPickTargetOnScreen: (updatedDraft: Action, targetActionId: String) -> Unit,
     onPickRegionOnScreen: (updatedDraft: Action, targetActionId: String) -> Unit,
+    onPickBannedColorOnScreen: (updatedDraft: Action, targetActionId: String) -> Unit = { _, _ -> },
     onRecropImage: (String, Bitmap) -> Unit,
     onSave: (Action) -> Unit,
     remoteControl: com.example.data.ActionRemoteControl? = null,
@@ -449,6 +450,8 @@ fun ActionEditorSheet(
                     BannedImagesEditorSection(
                         action = a,
                         images = images,
+                        lastPickedPixel = lastPickedPixel,
+                        onPickBannedColorOnScreen = { onPickBannedColorOnScreen(draft, a.id) },
                         onUpdate = { draft = it }
                     )
 

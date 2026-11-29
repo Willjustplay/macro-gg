@@ -301,6 +301,7 @@ class PlayerScreenCaptureService : Service() {
             synchronized(frameLock) {
                 latestBitmap?.recycle()
                 latestBitmap = null
+                latestFrame = null
             }
             PlayerSafeLogBus.info("Orientasi layar diperbarui (${width}x${height}).")
         } catch (t: Throwable) {
@@ -363,6 +364,7 @@ class PlayerScreenCaptureService : Service() {
             val totalBytes = rowBytes * imgH
 
             synchronized(frameLock) {
+                latestFrame = null
                 var dst = latestBitmap
                 if (dst == null || dst.isRecycled || dst.width != imgW || dst.height != imgH) {
                     dst?.recycle()
@@ -437,6 +439,7 @@ class PlayerScreenCaptureService : Service() {
         synchronized(frameLock) {
             latestBitmap?.recycle()
             latestBitmap = null
+            latestFrame = null
         }
     }
 
@@ -460,6 +463,7 @@ class PlayerScreenCaptureService : Service() {
 
         private val frameLock = Any()
         private var latestBitmap: Bitmap? = null
+        private var latestFrame: Frame? = null
         @Volatile private var activeInstance: PlayerScreenCaptureService? = null
         @Volatile var captureWidth: Int = 1080
         @Volatile var captureHeight: Int = 2400
@@ -491,14 +495,20 @@ class PlayerScreenCaptureService : Service() {
             }
         }
 
-        /** Returns an immutable snapshot [Frame] of the latest screen image for template matching. */
+        /** Returns an immutable snapshot [Frame] of the latest screen image for template matching (zero-copy when unchanged). */
         fun captureFrame(): Frame? {
             activeInstance?.checkAndHandleRotationThrottled()
             synchronized(frameLock) {
                 val bmp = latestBitmap ?: return null
-                if (bmp.isRecycled) return null
+                if (bmp.isRecycled) {
+                    latestFrame = null
+                    return null
+                }
+                latestFrame?.let { cached ->
+                    if (cached.width == bmp.width && cached.height == bmp.height) return cached
+                }
                 return try {
-                    bmp.toFrame()
+                    bmp.toFrame().also { latestFrame = it }
                 } catch (_: Throwable) {
                     null
                 }

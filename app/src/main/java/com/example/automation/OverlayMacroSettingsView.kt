@@ -126,6 +126,7 @@ class OverlayMacroSettingsView(
     private val onRecropExistingImage: (imageName: String) -> Unit,
     private val onAddNewCropImageAction: () -> Unit,
     private val onCropAddBannedImage: () -> Unit = {},
+    private val onPickAddBannedColor: (actionId: String?) -> Unit = {},
     private val onPickTargetOnScreen: (actionId: String) -> Unit,
     private val onPickRegionOnScreen: (actionId: String) -> Unit,
     private val onAddBranchClickTargetOnScreen: (parentId: String, slot: Slot, isStuckBranch: Boolean) -> Unit,
@@ -283,7 +284,8 @@ class OverlayMacroSettingsView(
         titleView.text = lockIcon + macro.name.ifBlank { "Macro Aktif" }
         val loopStr = if (macro.loopCount <= 0) "Loop ∞" else "Loop ${macro.loopCount}×"
         val recStr = if (macro.autoRecoverStuckSec > 0) " • Macet ${macro.autoRecoverStuckSec}d" else ""
-        val banStr = if (macro.bannedGuardEnabled && macro.bannedImages.isNotEmpty()) " • ⛔ ${macro.bannedImages.size}" else ""
+        val banCount = macro.totalBannedRuleCount()
+        val banStr = if (macro.bannedGuardEnabled && banCount > 0) " • ⛔ $banCount" else ""
         val accStr = if (macro.accountSwitch.enabled) " • 👥 ${macro.accountSwitch.accounts.count { it.enabled }}" else ""
         val extra = buildList {
             if (parentSet != null) add("📦 ${parentSet.name}")
@@ -295,7 +297,7 @@ class OverlayMacroSettingsView(
         subtitleView.text = "$loopStr • ${macro.actions.size} aksi$recStr$banStr$accStr$extra"
         tabActionsBtn.text = if (effectivelyLocked) "🔒Aksi" else "Aksi(${macro.actions.size})"
         tabWatchdogBtn.text = if (effectivelyLocked) "🔒Mct" else "Mct(${macro.stuckActions.size})"
-        tabBannedBtn.text = if (effectivelyLocked) "🔒Ban" else "⛔${macro.bannedImages.size}"
+        tabBannedBtn.text = if (effectivelyLocked) "🔒Ban" else "⛔$banCount"
         tabAccountBtn.text = if (effectivelyLocked) "🔒Akn" else "👥${macro.accountSwitch.accounts.size}"
 
         styleTab(tabSettingsBtn, activeTab == 0)
@@ -1219,7 +1221,7 @@ class OverlayMacroSettingsView(
         bodyContainer.addView(infoBox)
 
         val enableCheck = CheckBox(context).apply {
-            text = "Aktifkan Guard Banned Gambar (Selalu Aktif)"
+            text = "Aktifkan Guard Banned Gambar & Warna (Selalu Aktif)"
             isChecked = macro.bannedGuardEnabled
             setTextColor(Color.WHITE)
             textSize = 11.5f
@@ -1307,7 +1309,7 @@ class OverlayMacroSettingsView(
             orientation = HORIZONTAL
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(2)
-                bottomMargin = dp(8)
+                bottomMargin = dp(5)
             }
         }
         actionBtns.addView(makeBtn("Simpan Guard", "#DC2626", marginEndDp = 5) {
@@ -1321,12 +1323,89 @@ class OverlayMacroSettingsView(
             macro = updated
             onUpdateMacro(updated)
             updateHeader()
-            Toast.makeText(context, "Guard Banned Gambar disimpan.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, "Guard Banned disimpan.", Toast.LENGTH_SHORT).show()
         }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(5) })
-        actionBtns.addView(makeBtn("✂ Crop Banned", "#0F766E") {
+        actionBtns.addView(makeBtn("✂ Crop Gambar", "#0F766E") {
             onCropAddBannedImage()
         }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
         bodyContainer.addView(actionBtns)
+
+        bodyContainer.addView(makeBtn("🎨 Ambil Sampel Warna dari Layar", "#9333EA") {
+            onPickAddBannedColor(null)
+        }.apply {
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        })
+
+        // Active Banned Colors list
+        if (macro.bannedColors.isNotEmpty()) {
+            bodyContainer.addView(sectionLabel("Warna Diblokir (${macro.bannedColors.size})"))
+            macro.bannedColors.forEach { bc ->
+                val row = LinearLayout(context).apply {
+                    orientation = HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(8), dp(6), dp(8), dp(6))
+                    background = GradientDrawable().apply {
+                        setColor(Color.parseColor("#2A0F18"))
+                        cornerRadius = dp(10).toFloat()
+                        setStroke(dp(1), Color.parseColor("#7F1D1D"))
+                    }
+                    layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = dp(5)
+                    }
+                }
+                row.addView(View(context).apply {
+                    layoutParams = LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(8) }
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(runCatching { Color.parseColor(bc.colorHex) }.getOrDefault(Color.RED))
+                        setStroke(dp(1), Color.WHITE)
+                    }
+                })
+                val ptText = if (bc.hasSamplePoint) " (${bc.sampleX},${bc.sampleY})" else ""
+                row.addView(TextView(context).apply {
+                    text = "${bc.colorHex.uppercase()}$ptText • ±${bc.tolerance}"
+                    setTextColor(Color.WHITE)
+                    textSize = 10.5f
+                    layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+                })
+                if (bc.hasSamplePoint) {
+                    val scopeLabel = if (bc.matchSamplePointOnly) "Titik" else "Area"
+                    row.addView(makeSmallIconBtn(scopeLabel, if (bc.matchSamplePointOnly) "#7C3AED" else "#334155", marginEndDp = 4) {
+                        val nextColors = macro.bannedColors.map {
+                            if (it.id == bc.id) it.copy(matchSamplePointOnly = !it.matchSamplePointOnly) else it
+                        }
+                        val updated = macro.copy(bannedColors = nextColors)
+                        macro = updated
+                        onUpdateMacro(updated)
+                        rebuildBody()
+                    })
+                }
+                row.addView(makeSmallIconBtn("±", "#334155", marginEndDp = 4) {
+                    val nextTol = when {
+                        bc.tolerance < 18 -> 22
+                        bc.tolerance < 32 -> 36
+                        bc.tolerance < 50 -> 55
+                        else -> 12
+                    }
+                    val nextColors = macro.bannedColors.map {
+                        if (it.id == bc.id) it.copy(tolerance = nextTol) else it
+                    }
+                    val updated = macro.copy(bannedColors = nextColors)
+                    macro = updated
+                    onUpdateMacro(updated)
+                    rebuildBody()
+                })
+                row.addView(makeSmallIconBtn("✕", "#991B1B", marginEndDp = 0) {
+                    val updated = macro.copy(bannedColors = macro.bannedColors.filterNot { it.id == bc.id })
+                    macro = updated
+                    onUpdateMacro(updated)
+                    rebuildBody()
+                })
+                bodyContainer.addView(row)
+            }
+        }
 
         // Active Banned Images quick chips
         if (macro.bannedImages.isNotEmpty()) {
@@ -2837,13 +2916,53 @@ class OverlayMacroSettingsView(
                 val clickDurF = addNumberRow(bodyContainer, "Durasi tekan klik (ms)", action.clickDurationMs.toString())
                 val oxF = addSignedNumberRow(bodyContainer, "Offset X (px)", action.offsetX.toString())
                 val oyF = addSignedNumberRow(bodyContainer, "Offset Y (px)", action.offsetY.toString())
-                if (action.bannedImages.isNotEmpty()) {
+                val banRuleTotal = action.bannedImages.size + action.bannedColors.size
+                if (banRuleTotal > 0) {
                     bodyContainer.addView(TextView(context).apply {
-                        text = "⛔ ${action.bannedImages.size} gambar terlarang aktif (${bannedMode.shortLabel}) — atur daftar lengkap di editor aplikasi."
+                        text = "⛔ ${action.bannedImages.size} gambar & ${action.bannedColors.size} warna terlarang (${bannedMode.shortLabel})"
                         setTextColor(Color.parseColor("#FCA5A5"))
                         textSize = 10.5f
                         setPadding(0, dp(2), 0, dp(4))
                     })
+                    if (action.bannedColors.isNotEmpty()) {
+                        val bcScroll = HorizontalScrollView(context).apply {
+                            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(4) }
+                        }
+                        val bcRow = LinearLayout(context).apply { orientation = HORIZONTAL }
+                        action.bannedColors.forEach { bc ->
+                            val chip = LinearLayout(context).apply {
+                                orientation = HORIZONTAL
+                                gravity = Gravity.CENTER_VERTICAL
+                                setPadding(dp(7), dp(4), dp(7), dp(4))
+                                background = GradientDrawable().apply {
+                                    setColor(Color.parseColor("#7F1D1D"))
+                                    cornerRadius = dp(10).toFloat()
+                                }
+                                layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(4) }
+                                setOnClickListener {
+                                    onUpdateAction(action.id) { cur ->
+                                        if (cur is ImageAction) cur.copy(bannedColors = cur.bannedColors.filterNot { it.id == bc.id }) else cur
+                                    }
+                                }
+                            }
+                            chip.addView(View(context).apply {
+                                layoutParams = LayoutParams(dp(11), dp(11)).apply { marginEnd = dp(4) }
+                                background = GradientDrawable().apply {
+                                    shape = GradientDrawable.OVAL
+                                    setColor(runCatching { Color.parseColor(bc.colorHex) }.getOrDefault(Color.RED))
+                                    setStroke(dp(1), Color.WHITE)
+                                }
+                            })
+                            chip.addView(TextView(context).apply {
+                                text = "${bc.colorHex.uppercase()} ✕"
+                                setTextColor(Color.WHITE)
+                                textSize = 10f
+                            })
+                            bcRow.addView(chip)
+                        }
+                        bcScroll.addView(bcRow)
+                        bodyContainer.addView(bcScroll)
+                    }
                     val bmBtns = mutableListOf<Pair<BannedImageMode, TextView>>()
                     val bmRow = LinearLayout(context).apply {
                         orientation = HORIZONTAL
@@ -2863,6 +2982,9 @@ class OverlayMacroSettingsView(
                     }
                     bodyContainer.addView(bmRow)
                 }
+                bodyContainer.addView(makeBtn("🎨 + Sampel Warna Terlarang dari Layar", "#991B1B") {
+                    onPickAddBannedColor(action.id)
+                }.apply { layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) } })
                 addBranchModePicker("Setelah cabang Ditemukan:", foundMode) { foundMode = it }
                 addBranchActionsControls(action.id, Slot.THEN, action.thenActions, "#065F46")
 

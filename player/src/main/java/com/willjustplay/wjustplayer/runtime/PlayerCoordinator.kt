@@ -366,7 +366,7 @@ object PlayerCoordinator {
     }
 
     fun macroNeedsScreenCapture(macro: Macro): Boolean =
-        (macro.bannedGuardEnabled && macro.bannedImages.any { it.isNotBlank() }) ||
+        macro.hasActiveBannedGuard() ||
             (macro.aiConfig.enabled && (macro.aiConfig.detectVisualDeadlock || macro.aiConfig.autoRecoverErrors) && PlayerVisionAiClient.isInstalled(appCtx)) ||
             (macro.accountSwitch.enabled &&
                 macro.accountSwitch.method != AccountSwitchMethod.CLONE_APP &&

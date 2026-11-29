@@ -186,6 +186,7 @@ fun MacroEditorScreen(
     onLaunchCropOverlay: (Macro, String?) -> Unit,
     onLaunchTargetPickerOverlay: (Macro, String) -> Unit,
     onLaunchRegionPickerOverlay: (Macro, String) -> Unit,
+    onLaunchBannedColorPickerOverlay: (Macro, String?) -> Unit = { _, _ -> },
     onLaunchRecorderOverlay: (Macro) -> Unit,
     onBack: () -> Unit
 ) {
@@ -495,7 +496,7 @@ fun MacroEditorScreen(
                 val tabLabels = listOf(
                     mainTabLabel,
                     "Macet (${macro.stuckActions.size})",
-                    "⛔ Ban (${macro.bannedImages.size})",
+                    "⛔ Ban (${macro.totalBannedRuleCount()})",
                     "👥 Akun (${macro.accountSwitch.accounts.size})"
                 )
                 SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
@@ -846,9 +847,13 @@ fun MacroEditorScreen(
                         macro = macro,
                         images = images,
                         imageFolders = imageFolders,
+                        lastPickedPixel = lastPickedPixel,
                         onUpdateMacro = onUpdateMacro,
                         onCropNewBannedImage = {
                             onLaunchCropOverlay(macro, FloatingOverlayService.TARGET_ADD_BANNED_IMAGE)
+                        },
+                        onPickNewBannedColor = {
+                            onLaunchBannedColorPickerOverlay(macro, FloatingOverlayService.TARGET_ADD_BANNED_COLOR)
                         }
                     )
                 }
@@ -1105,6 +1110,12 @@ fun MacroEditorScreen(
                 onUpdateMacro(updatedMacro)
                 editingAction = null
                 onLaunchRegionPickerOverlay(updatedMacro, targetActionId)
+            },
+            onPickBannedColorOnScreen = { updatedDraft, targetActionId ->
+                val updatedMacro = macro.updateAnyAction(updatedDraft.id) { updatedDraft }
+                onUpdateMacro(updatedMacro)
+                editingAction = null
+                onLaunchBannedColorPickerOverlay(updatedMacro, targetActionId)
             },
             onRecropImage = onRecropImage,
             remoteControl = macro.actionRemoteControls[act.id],

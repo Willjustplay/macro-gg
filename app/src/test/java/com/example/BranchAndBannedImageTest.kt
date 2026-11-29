@@ -3,6 +3,7 @@ package com.example
 import com.example.automation.LogLevel
 import com.example.automation.MacroRunner
 import com.example.automation.MacroRuntime
+import com.example.data.BannedColor
 import com.example.data.BannedImageMode
 import com.example.data.BranchConditionType
 import com.example.data.BranchNavigationMode
@@ -1470,5 +1471,203 @@ class BranchAndBannedImageTest {
         assertTrue("Expected redirected X near 784, got ${redirected.first}", kotlin.math.abs(redirected.first - 784) <= 6)
         assertTrue("Expected redirected Y near 1424, got ${redirected.second}", kotlin.math.abs(redirected.second - 1424) <= 6)
         assertTrue("Expected 12 guarded clicks on 1080x1920 textured frame to finish swiftly (<2500ms), took ${elapsedMs}ms", elapsedMs < 2500L)
+    }
+
+    private fun solidPatch(w: Int, h: Int, argb: Int): Frame = Frame(w, h, IntArray(w * h) { argb })
+
+    @Test
+    fun bannedColor_clickActionBlocksDirectHitAndRedirectsNearBannedColorToSafeSimilar() = runTest {
+        val screen = blankScreen(240, 160)
+        val buttonPatch = makePatternFrame(24, 24, seed = 1)
+        val redBadge = solidPatch(20, 20, 0xFFE11D48.toInt())
+
+        // Button #1 at (30, 40) -> center (42, 52), right next to crimson badge at [58..78, 40..60]
+        stamp(screen, buttonPatch, 30, 40)
+        stamp(screen, redBadge, 58, 40)
+        // Identical safe Button #2 at (170, 90) -> center (182, 102)
+        stamp(screen, buttonPatch, 170, 90)
+
+        val rt = FakeRuntime(
+            frameProvider = { screen },
+            screenWidth = 240,
+            screenHeight = 160
+        )
+        val macro = Macro(
+            loopCount = 1,
+            sourceWidth = 240,
+            sourceHeight = 160,
+            bannedGuardEnabled = true,
+            bannedColors = listOf(
+                BannedColor(
+                    colorHex = "#E11D48",
+                    sampleX = 68,
+                    sampleY = 50,
+                    tolerance = 20,
+                    matchSamplePointOnly = false
+                )
+            ),
+            bannedMode = BannedImageMode.AVOID_MATCH_AREA,
+            bannedAvoidRadiusPx = 45,
+            actions = listOf(
+                ClickAction(x = 68, y = 50, delayAfterMs = 0), // directly ON crimson badge -> BLOCKED!
+                ClickAction(x = 42, y = 52, delayAfterMs = 0)  // on Button #1 near crimson badge -> REDIRECT to Button #2!
+            )
+        )
+
+        MacroRunner(rt).run(macro)
+
+        assertEquals("Direct click on banned color must be blocked; click near it must redirect to safe Button #2", 1, rt.clicks.size)
+        val (cx, cy, _) = rt.clicks.single()
+        assertTrue("Expected redirected X near 182, got $cx", kotlin.math.abs(cx - 182) <= 3)
+        assertTrue("Expected redirected Y near 102, got $cy", kotlin.math.abs(cy - 102) <= 3)
+        assertTrue(rt.logs.any { it.contains("DIBLOKIR") })
+        assertTrue(rt.logs.any { it.contains("dialihkan ke objek serupa aman") })
+    }
+
+    @Test
+    fun bannedColor_samplePointOnlyMonitorsExactScaledPointInBlockIfPresentMode() = runTest {
+        // Authoring resolution 240x160 -> live screen 480x320 (2x scale).
+        // Sample point (180, 30) scales to (360, 60) on live screen!
+        val activeWarnScreen = blankScreen(480, 320)
+        stamp(activeWarnScreen, solidPatch(16, 16, 0xFFFF1744.toInt()), 352, 52) // covers (360, 60)
+
+        val safeScreen = blankScreen(480, 320)
+        // Put the exact same crimson color elsewhere at (40, 260) — NOT at sample point (360, 60)!
+        stamp(safeScreen, solidPatch(24, 24, 0xFFFF1744.toInt()), 40, 260)
+
+        val macro = Macro(
+            loopCount = 1,
+            sourceWidth = 240,
+            sourceHeight = 160,
+            autoScaleResolution = true,
+            bannedGuardEnabled = true,
+            bannedColors = listOf(
+                BannedColor(
+                    colorHex = "#FF1744",
+                    label = "HP Kritis",
+                    sampleX = 180,
+                    sampleY = 30,
+                    tolerance = 18,
+                    matchSamplePointOnly = true
+                )
+            ),
+            bannedMode = BannedImageMode.BLOCK_IF_PRESENT,
+            actions = listOf(ClickAction(x = 50, y = 50, delayAfterMs = 0))
+        )
+
+        val rtBlocked = FakeRuntime(frameProvider = { activeWarnScreen }, screenWidth = 480, screenHeight = 320)
+        MacroRunner(rtBlocked).run(macro)
+        assertTrue("Click must be blocked when sampled HUD point shows banned color", rtBlocked.clicks.isEmpty())
+
+        val rtAllowed = FakeRuntime(frameProvider = { safeScreen }, screenWidth = 480, screenHeight = 320)
+        MacroRunner(rtAllowed).run(macro)
+        assertEquals("Click must be allowed when sampled HUD point is clear even if color exists elsewhere", 1, rtAllowed.clicks.size)
+    }
+
+    @Test
+    fun bannedColor_imageActionPerActionAvoidsCopyNearBannedColorAndClicksSafeCopy() = runTest {
+        val screen = blankScreen(240, 160)
+        val targetPatch = makePatternFrame(24, 24, seed = 1)
+        val crimsonDot = solidPatch(16, 16, 0xFFE11D48.toInt())
+
+        // Copy #1 at (30, 40) next to crimson dot at (58, 44) -> AVOIDED by per-action bannedColors!
+        stamp(screen, targetPatch, 30, 40)
+        stamp(screen, crimsonDot, 58, 44)
+        // Copy #2 at (170, 90) -> SAFE!
+        stamp(screen, targetPatch, 170, 90)
+
+        val rt = FakeRuntime(
+            frameProvider = { screen },
+            templates = mapOf("target.png" to PreparedTemplate("target.png", targetPatch)),
+            screenWidth = 240,
+            screenHeight = 160
+        )
+        val macro = Macro(
+            loopCount = 1,
+            sourceWidth = 240,
+            sourceHeight = 160,
+            bannedGuardEnabled = false,
+            actions = listOf(
+                ImageAction(
+                    imageName = "target.png",
+                    threshold = 0.80f,
+                    timeoutMs = 0,
+                    delayAfterMs = 0,
+                    clickOnFound = true,
+                    bannedColors = listOf(
+                        BannedColor(colorHex = "#E11D48", sampleX = 64, sampleY = 50, tolerance = 20)
+                    ),
+                    bannedMode = BannedImageMode.AVOID_MATCH_AREA,
+                    bannedAvoidRadiusPx = 40
+                )
+            )
+        )
+
+        MacroRunner(rt).run(macro)
+
+        assertEquals(1, rt.clicks.size)
+        val (cx, cy, _) = rt.clicks.single()
+        assertTrue("Expected safe copy X near 182, got $cx", kotlin.math.abs(cx - 182) <= 3)
+        assertTrue("Expected safe copy Y near 102, got $cy", kotlin.math.abs(cy - 102) <= 3)
+    }
+
+    @Test
+    fun bannedColor_wjmBundlePreservesGlobalAndPerActionBannedColors() {
+        val globalColor = BannedColor(
+            colorHex = "#E11D48",
+            label = "Merah Bahaya",
+            sampleX = 320,
+            sampleY = 540,
+            tolerance = 24,
+            matchSamplePointOnly = true
+        )
+        val localColor = BannedColor(
+            colorHex = "#64748B",
+            sampleX = 120,
+            sampleY = 220,
+            tolerance = 16,
+            matchSamplePointOnly = false
+        )
+        val macro = Macro(
+            id = "m_banned_colors",
+            name = "Macro Banned Warna",
+            bannedGuardEnabled = true,
+            bannedColors = listOf(globalColor),
+            actions = listOf(
+                ImageAction(
+                    imageName = "btn.png",
+                    bannedColors = listOf(localColor)
+                )
+            )
+        )
+        assertTrue(macro.hasActiveBannedGuard())
+        assertEquals(1, macro.totalBannedRuleCount())
+
+        val fakePngs = mapOf("btn.png" to byteArrayOf(1, 2, 3))
+        val out = ByteArrayOutputStream()
+        MacroBundleCodec.writeEncryptedMacroWjm(
+            root = macro,
+            lookupMacro = { null },
+            loadImage = { n -> fakePngs[n]?.let { n to it } },
+            output = out
+        )
+        val restored = MacroBundleCodec.readEncryptedWjm(out.toByteArray().inputStream()).macros.single()
+        assertEquals(1, restored.bannedColors.size)
+        val rc = restored.bannedColors.single()
+        assertEquals("#E11D48", rc.colorHex)
+        assertEquals("Merah Bahaya", rc.label)
+        assertEquals(320, rc.sampleX)
+        assertEquals(540, rc.sampleY)
+        assertEquals(24, rc.tolerance)
+        assertTrue(rc.matchSamplePointOnly)
+
+        val restoredImg = restored.actions.single() as ImageAction
+        assertEquals(1, restoredImg.bannedColors.size)
+        val rlc = restoredImg.bannedColors.single()
+        assertEquals("#64748B", rlc.colorHex)
+        assertEquals(120, rlc.sampleX)
+        assertEquals(220, rlc.sampleY)
+        assertEquals(16, rlc.tolerance)
+        assertFalse(rlc.matchSamplePointOnly)
     }
 }

@@ -143,6 +143,7 @@ class FloatingOverlayService : Service() {
     private var recorderParams: WindowManager.LayoutParams? = null
 
     private var targetPickerView: OverlayTargetPickerView? = null
+    private var targetPickerSnapshot: Bitmap? = null
 
     private var markerEditorView: View? = null
     private var markerEditorParams: WindowManager.LayoutParams? = null
@@ -295,6 +296,15 @@ class FloatingOverlayService : Service() {
                 if (!targetActionId.isNullOrBlank()) {
                     mainHandler.postDelayed({ launchTargetPicker(targetActionId, reopenSettingsActionId = null) }, 180L)
                 }
+                return START_STICKY
+            }
+            ACTION_PICK_BANNED_COLOR -> {
+                val targetActionId = intent.getStringExtra(EXTRA_TARGET_ACTION_ID)
+                ensureOverlayRunning()
+                mainHandler.postDelayed(
+                    { launchBannedColorPicker(targetActionId = targetActionId, reopenSettingsActionId = null) },
+                    200L
+                )
                 return START_STICKY
             }
         }
@@ -864,6 +874,14 @@ class FloatingOverlayService : Service() {
                     reopenSettingsActionId = TARGET_ADD_BANNED_IMAGE
                 )
             },
+            onPickAddBannedColor = { actionId ->
+                dismissMacroSettingsPanel()
+                val target = actionId ?: TARGET_ADD_BANNED_COLOR
+                launchBannedColorPicker(
+                    targetActionId = target,
+                    reopenSettingsActionId = target
+                )
+            },
             onPickTargetOnScreen = { actionId ->
                 dismissMacroSettingsPanel()
                 launchTargetPicker(actionId, reopenSettingsActionId = actionId)
@@ -1247,11 +1265,149 @@ class FloatingOverlayService : Service() {
         }
     }
 
+    private fun launchBannedColorPicker(
+        targetActionId: String? = null,
+        reopenSettingsActionId: String? = null
+    ) {
+        if (targetPickerView != null) dismissTargetPicker()
+        if (isOverlayHidden) exitHideButtonsMode()
+        dismissMarkerEditor()
+        refreshScreenSize()
+
+        if (!ScreenCaptureService.isCapturing.value) {
+            Toast.makeText(this, "Izinkan tangkap layar untuk mengambil sampel warna", Toast.LENGTH_SHORT).show()
+            ScreenCapturePermissionActivity.request(this) {
+                mainHandler.post { launchBannedColorPicker(targetActionId, reopenSettingsActionId) }
+            }
+            return
+        }
+
+        setOverlayChromeVisibility(View.INVISIBLE)
+        serviceScope.launch {
+            delay(160L)
+            val snapshot = withContext(Dispatchers.Default) {
+                ScreenCaptureService.captureBitmapCopy()
+            }
+            if (snapshot == null || snapshot.isRecycled) {
+                setOverlayChromeVisibility(View.VISIBLE)
+                applyMarkerVisibility()
+                Toast.makeText(this@FloatingOverlayService, "Gagal mengambil tangkapan layar. Coba lagi.", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            refreshScreenSize()
+            val sw = screenWidth.coerceAtLeast(1)
+            val sh = screenHeight.coerceAtLeast(1)
+            val isPerAction = !targetActionId.isNullOrBlank() && targetActionId != TARGET_ADD_BANNED_COLOR
+            val title = if (isPerAction) {
+                "🎨 Geser Titik Sampel Warna Terlarang (Aksi)"
+            } else {
+                "🎨 Geser Titik Sampel Warna Terlarang"
+            }
+
+            fun sampleFromSnapshot(px: Int, py: Int): String? {
+                if (snapshot.isRecycled || snapshot.width <= 0 || snapshot.height <= 0) return null
+                val bx = if (snapshot.width != sw) ((px.toLong() * snapshot.width) / sw).toInt() else px
+                val by = if (snapshot.height != sh) ((py.toLong() * snapshot.height) / sh).toInt() else py
+                val argb = runCatching {
+                    snapshot.getPixel(bx.coerceIn(0, snapshot.width - 1), by.coerceIn(0, snapshot.height - 1))
+                }.getOrNull() ?: return null
+                return com.example.vision.ColorUtil.toHex(argb)
+            }
+
+            val initX = sw / 2
+            val initY = sh / 2
+            val initHex = sampleFromSnapshot(initX, initY) ?: "#EF4444"
+
+            targetPickerSnapshot?.let { if (!it.isRecycled) it.recycle() }
+            targetPickerSnapshot = snapshot
+
+            val picker = OverlayTargetPickerView(
+                context = this@FloatingOverlayService,
+                title = title,
+                accentHex = "#EF4444",
+                isDualPoint = false,
+                initialX1 = initX,
+                initialY1 = initY,
+                sampleColor = true,
+                initialHexColor = initHex,
+                backgroundSnapshot = snapshot,
+                pixelSampler = ::sampleFromSnapshot,
+                onSave = { nx1, ny1, _, _, hex ->
+                    val finalHex = hex ?: sampleFromSnapshot(nx1, ny1) ?: "#EF4444"
+                    AutomationCoordinator.publishPickedPixel(nx1, ny1, finalHex)
+                    if (isPerAction) {
+                        AutomationCoordinator.addBannedColorToImageAction(
+                            actionId = targetActionId,
+                            screenX = nx1,
+                            screenY = ny1,
+                            hexColor = finalHex,
+                            screenW = sw,
+                            screenH = sh
+                        )
+                    } else {
+                        AutomationCoordinator.addBannedColorToActiveMacro(
+                            screenX = nx1,
+                            screenY = ny1,
+                            hexColor = finalHex,
+                            screenW = sw,
+                            screenH = sh
+                        )
+                    }
+                    dismissTargetPicker()
+                    Toast.makeText(
+                        this@FloatingOverlayService,
+                        "⛔ Warna terlarang $finalHex ($nx1, $ny1) disimpan!",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    when (reopenSettingsActionId) {
+                        TARGET_ADD_BANNED_COLOR -> showMacroSettingsPanel(initialTab = 3)
+                        null -> {}
+                        else -> {
+                            val tabIdx = overlayTabForAction(reopenSettingsActionId)
+                            showMacroSettingsPanel(initialTab = tabIdx, initialEditActionId = reopenSettingsActionId)
+                        }
+                    }
+                },
+                onCancel = {
+                    dismissTargetPicker()
+                    when (reopenSettingsActionId) {
+                        TARGET_ADD_BANNED_COLOR -> showMacroSettingsPanel(initialTab = 3)
+                        null -> {}
+                        else -> {
+                            val tabIdx = overlayTabForAction(reopenSettingsActionId)
+                            showMacroSettingsPanel(initialTab = tabIdx, initialEditActionId = reopenSettingsActionId)
+                        }
+                    }
+                }
+            )
+
+            val params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                overlayType(),
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
+            ).also { applyFullScreenCutout(it) }
+
+            if (safeAddView(picker, params)) {
+                targetPickerView = picker
+            } else {
+                dismissTargetPicker()
+            }
+        }
+    }
+
     private fun dismissTargetPicker() {
         targetPickerView?.let {
             try { windowManager.removeView(it) } catch (_: Throwable) {}
         }
         targetPickerView = null
+        targetPickerSnapshot?.let { bmp ->
+            runCatching { if (!bmp.isRecycled) bmp.recycle() }
+        }
+        targetPickerSnapshot = null
         if (AutomationCoordinator.engineState.value != EngineState.RUNNING && !isColorSpyVisible) {
             ScreenCaptureService.highFrequencyCapture = false
         }
@@ -2669,7 +2825,7 @@ class FloatingOverlayService : Service() {
             Toast.makeText(this, "Disalin: (${p.x},${p.y}) $hex", Toast.LENGTH_SHORT).show()
         })
 
-        root.addView(makeCompactButton("+Aksi", "#7C3AED", marginEndDp = 0) {
+        root.addView(makeCompactButton("+Aksi", "#7C3AED", marginEndDp = 4) {
             val p = colorSpyParams ?: return@makeCompactButton
             val hex = ScreenCaptureService.samplePixelHex(p.x, p.y) ?: "#FFFFFF"
             AutomationCoordinator.publishPickedPixel(p.x, p.y, hex)
@@ -2677,6 +2833,15 @@ class FloatingOverlayService : Service() {
                 macro.copy(actions = macro.actions + ColorAction(x = p.x, y = p.y, color = hex))
             }
             Toast.makeText(this, "Deteksi Warna $hex ditambahkan", Toast.LENGTH_SHORT).show()
+        })
+
+        root.addView(makeCompactButton("⛔Ban", "#DC2626", marginEndDp = 0) {
+            val p = colorSpyParams ?: return@makeCompactButton
+            val hex = ScreenCaptureService.samplePixelHex(p.x, p.y) ?: "#EF4444"
+            refreshScreenSize()
+            AutomationCoordinator.publishPickedPixel(p.x, p.y, hex)
+            AutomationCoordinator.addBannedColorToActiveMacro(p.x, p.y, hex, screenWidth, screenHeight)
+            Toast.makeText(this, "⛔ Warna terlarang $hex (${p.x},${p.y}) ditambahkan!", Toast.LENGTH_SHORT).show()
         })
 
         val params = WindowManager.LayoutParams(
@@ -2770,10 +2935,12 @@ class FloatingOverlayService : Service() {
         const val ACTION_PICK_REGION = "com.example.action.PICK_REGION"
         const val ACTION_OPEN_RECORDER = "com.example.action.OPEN_RECORDER"
         const val ACTION_PICK_TARGET = "com.example.action.PICK_TARGET"
+        const val ACTION_PICK_BANNED_COLOR = "com.example.action.PICK_BANNED_COLOR"
         const val EXTRA_ADD_TO_MACRO = "add_to_macro"
         const val EXTRA_TARGET_ACTION_ID = "target_action_id"
         const val EXTRA_TARGET_FOLDER = "target_folder"
         const val TARGET_ADD_BANNED_IMAGE = "__ADD_BANNED_IMAGE__"
+        const val TARGET_ADD_BANNED_COLOR = "__ADD_BANNED_COLOR__"
 
         fun start(
             context: Context,

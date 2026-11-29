@@ -1630,7 +1630,7 @@ private fun MacroListCard(
     val hasRandom = allActions.any { it.chancePercent < 100 }
     val stuckActionCount = remember(macro) { macro.countStuckActions() }
     val hasWatchdog = macro.autoRecoverStuckSec > 0 && stuckActionCount > 0
-    val hasBannedGuard = macro.bannedGuardEnabled && macro.bannedImages.any { it.isNotBlank() }
+    val hasBannedGuard = macro.hasActiveBannedGuard()
     val hasMultiAccount = macro.accountSwitch.enabled
     val hasHumanizer = macro.humanizer.preset != com.example.data.HumanizerPreset.OFF
     val scaleTransform = remember(macro.sourceWidth, macro.sourceHeight, macro.autoScaleResolution, macro.scaleMode, screenW, screenH) {
@@ -1843,7 +1843,7 @@ private fun MacroListCard(
                         FeatureTag("🛡 Anti-Macet ${macro.autoRecoverStuckSec}d", Color(0xFFF97316))
                     }
                     if (hasBannedGuard) {
-                        FeatureTag("⛔ Banned ${macro.bannedImages.size}", Color(0xFFEF4444))
+                        FeatureTag("⛔ Banned ${macro.totalBannedRuleCount()}", Color(0xFFEF4444))
                     }
                     if (hasMultiAccount) {
                         FeatureTag("👥 ${macro.accountSwitch.accounts.size} Akun", Color(0xFF0EA5E9))

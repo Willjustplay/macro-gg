@@ -718,6 +718,17 @@ private fun WjustMacroApp() {
                         targetActionId = targetActionId
                     )
                 },
+                onLaunchBannedColorPickerOverlay = { m, targetActionId ->
+                    AutomationCoordinator.selectMacro(m)
+                    if (Settings.canDrawOverlays(context)) {
+                        (context as? Activity)?.moveTaskToBack(true)
+                    }
+                    launchOverlay(
+                        action = FloatingOverlayService.ACTION_PICK_BANNED_COLOR,
+                        addToMacro = false,
+                        targetActionId = targetActionId
+                    )
+                },
                 onLaunchRecorderOverlay = { m ->
                     AutomationCoordinator.selectMacro(m)
                     launchOverlay(FloatingOverlayService.ACTION_OPEN_RECORDER)

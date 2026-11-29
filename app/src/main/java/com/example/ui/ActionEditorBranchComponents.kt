@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Block
+import androidx.compose.material.icons.filled.Colorize
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material3.FilledTonalButton
@@ -453,16 +454,30 @@ internal fun MultiImageScanEditorSection(
 internal fun BannedImagesEditorSection(
     action: ImageAction,
     images: List<ImageAsset>,
+    lastPickedPixel: PickedPixel? = null,
+    onPickBannedColorOnScreen: (() -> Unit)? = null,
     onUpdate: (ImageAction) -> Unit
 ) {
     var showBannedPicker by remember(action.id) { mutableStateOf(false) }
+    var manualHex by remember(action.id) { mutableStateOf("") }
     val bannedAccent = Color(0xFFEF4444)
+    val colorAccent = Color(0xFF9333EA)
+    val hasAnyBan = action.bannedImages.isNotEmpty() || action.bannedColors.isNotEmpty()
+
+    fun addLocalBannedColor(entry: com.example.data.BannedColor) {
+        val exists = action.bannedColors.any {
+            it.colorHex.equals(entry.colorHex, ignoreCase = true) &&
+                it.sampleX == entry.sampleX && it.sampleY == entry.sampleY
+        }
+        if (!exists) onUpdate(action.copy(bannedColors = action.bannedColors + entry))
+    }
+
     Surface(
         shape = RoundedCornerShape(12.dp),
-        color = bannedAccent.copy(alpha = if (action.bannedImages.isNotEmpty()) 0.09f else 0.04f),
+        color = bannedAccent.copy(alpha = if (hasAnyBan) 0.09f else 0.04f),
         border = BorderStroke(
             1.dp,
-            bannedAccent.copy(alpha = if (action.bannedImages.isNotEmpty()) 0.45f else 0.25f)
+            bannedAccent.copy(alpha = if (hasAnyBan) 0.45f else 0.25f)
         )
     ) {
         Column(
@@ -489,14 +504,14 @@ internal fun BannedImagesEditorSection(
                     )
                     Column {
                         Text(
-                            "Gambar Terlarang (Hindari Klik)",
+                            "Gambar & Warna Terlarang (Hindari Klik)",
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.Bold,
                             color = bannedAccent
                         )
                         Text(
-                            if (action.bannedImages.isEmpty()) "Belum ada — opsional untuk mencegah salah klik"
-                            else "${action.bannedImages.size} gambar diblokir • ${action.bannedMode.shortLabel}",
+                            if (!hasAnyBan) "Belum ada — opsional untuk mencegah salah klik"
+                            else "${action.bannedImages.size} gambar & ${action.bannedColors.size} warna • ${action.bannedMode.shortLabel}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -533,7 +548,113 @@ internal fun BannedImagesEditorSection(
                 }
             }
 
+            if (action.bannedColors.isNotEmpty()) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    action.bannedColors.forEach { bc ->
+                        val dot = parseHexColorOrNull(bc.colorHex) ?: bannedAccent
+                        FilterChip(
+                            selected = true,
+                            onClick = {
+                                onUpdate(action.copy(bannedColors = action.bannedColors.filterNot { it.id == bc.id }))
+                            },
+                            leadingIcon = {
+                                Box(
+                                    modifier = Modifier
+                                        .size(12.dp)
+                                        .clip(CircleShape)
+                                        .background(dot)
+                                        .border(1.dp, Color.White, CircleShape)
+                                )
+                            },
+                            label = {
+                                val ptTag = if (bc.hasSamplePoint && bc.matchSamplePointOnly) " [Titik]" else ""
+                                Text(
+                                    "${bc.colorHex.uppercase()}$ptTag ✕",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                        )
+                    }
+                }
+            }
+
+            if (onPickBannedColorOnScreen != null) {
+                FilledTonalButton(
+                    onClick = onPickBannedColorOnScreen,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Icon(
+                        Icons.Filled.Colorize,
+                        contentDescription = null,
+                        tint = colorAccent,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        "Ambil Sampel Warna Terlarang dari Layar",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colorAccent
+                    )
+                }
+            }
+
             if (showBannedPicker) {
+                if (lastPickedPixel != null) {
+                    val spyDot = parseHexColorOrNull(lastPickedPixel.hexColor) ?: bannedAccent
+                    FilledTonalButton(
+                        onClick = {
+                            addLocalBannedColor(
+                                com.example.data.BannedColor(
+                                    colorHex = lastPickedPixel.hexColor.uppercase(),
+                                    sampleX = lastPickedPixel.x,
+                                    sampleY = lastPickedPixel.y,
+                                    tolerance = 22
+                                )
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(12.dp)
+                                .clip(CircleShape)
+                                .background(spyDot)
+                                .border(1.dp, Color.White, CircleShape)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "Pakai Color Spy: ${lastPickedPixel.hexColor.uppercase()} (${lastPickedPixel.x},${lastPickedPixel.y})",
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = manualHex,
+                        onValueChange = { manualHex = it.trim().take(7) },
+                        label = { Text("Warna hex (#RRGGBB)") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    val parsed = com.example.vision.ColorUtil.parseHex(manualHex)
+                    FilledTonalButton(
+                        enabled = parsed != null,
+                        onClick = {
+                            parsed?.let { argb ->
+                                addLocalBannedColor(com.example.data.BannedColor(colorHex = com.example.vision.ColorUtil.toHex(argb)))
+                                manualHex = ""
+                            }
+                        }
+                    ) {
+                        Text("+ Warna", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
                 val candidates = images.filter { it.name != action.imageName }
                 if (candidates.isEmpty()) {
                     Text(
@@ -599,7 +720,7 @@ internal fun BannedImagesEditorSection(
                 }
             }
 
-            if (action.bannedImages.isNotEmpty()) {
+            if (hasAnyBan) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     BannedImageMode.entries.forEach { bm ->
                         FilterChip(
@@ -614,21 +735,23 @@ internal fun BannedImagesEditorSection(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Column {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("Kemiripan Gambar Terlarang", style = MaterialTheme.typography.bodySmall)
-                        Text(
-                            "${(action.bannedThreshold * 100).roundToInt()}%",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = bannedAccent
+                if (action.bannedImages.isNotEmpty()) {
+                    Column {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("Kemiripan Gambar Terlarang", style = MaterialTheme.typography.bodySmall)
+                            Text(
+                                "${(action.bannedThreshold * 100).roundToInt()}%",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = bannedAccent
+                            )
+                        }
+                        Slider(
+                            value = action.bannedThreshold,
+                            onValueChange = { onUpdate(action.copy(bannedThreshold = it)) },
+                            valueRange = 0.50f..0.99f
                         )
                     }
-                    Slider(
-                        value = action.bannedThreshold,
-                        onValueChange = { onUpdate(action.copy(bannedThreshold = it)) },
-                        valueRange = 0.50f..0.99f
-                    )
                 }
                 if (action.bannedMode == BannedImageMode.AVOID_MATCH_AREA) {
                     BranchNumberInput("Radius aman hindar (px)", action.bannedAvoidRadiusPx.toString()) {

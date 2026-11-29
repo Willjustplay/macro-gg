@@ -756,7 +756,83 @@ object AutomationCoordinator {
                 bannedImages = (macro.bannedImages + clean).distinct()
             )
         }
-        ExecutionLogBus.image("⛔ Gambar terlarang '$clean' ditambahkan ke Guard Banned Gambar (selalu aktif).")
+        ExecutionLogBus.image("⛔ Gambar terlarang '$clean' ditambahkan ke Guard Banned (selalu aktif).")
+    }
+
+    fun addBannedColorToActiveMacro(
+        screenX: Int,
+        screenY: Int,
+        hexColor: String,
+        screenW: Int = 0,
+        screenH: Int = 0,
+        tolerance: Int = 22,
+        matchSamplePointOnly: Boolean = false,
+        label: String = ""
+    ) {
+        if (rejectIfActiveMacroLocked()) return
+        val parsed = com.example.vision.ColorUtil.parseHex(hexColor) ?: return
+        val cleanHex = com.example.vision.ColorUtil.toHex(parsed)
+        val (sw, sh) = resolveScreenSize(screenW, screenH)
+        updateActiveMacro(persist = true) { macro ->
+            val base = ResolutionScaler.ensureAuthoringResolution(macro, sw, sh)
+            val t = ResolutionScaler.forMacro(base, sw, sh)
+            val (ax, ay) = if (screenX >= 0 && screenY >= 0) t.unscalePoint(screenX, screenY) else (-1 to -1)
+            val entry = com.example.data.BannedColor(
+                colorHex = cleanHex,
+                label = label.trim(),
+                sampleX = ax,
+                sampleY = ay,
+                tolerance = tolerance.coerceIn(0, 100),
+                matchSamplePointOnly = matchSamplePointOnly && ax >= 0 && ay >= 0
+            )
+            val exists = base.bannedColors.any {
+                it.colorHex.equals(cleanHex, ignoreCase = true) && it.sampleX == ax && it.sampleY == ay
+            }
+            val nextColors = if (exists) base.bannedColors else base.bannedColors + entry
+            base.copy(
+                bannedGuardEnabled = true,
+                bannedColors = nextColors
+            )
+        }
+        val ptTag = if (screenX >= 0 && screenY >= 0) " dari titik ($screenX, $screenY)" else ""
+        ExecutionLogBus.color("⛔ Warna terlarang $cleanHex$ptTag ditambahkan ke Guard Banned (selalu aktif).")
+    }
+
+    fun addBannedColorToImageAction(
+        actionId: String,
+        screenX: Int,
+        screenY: Int,
+        hexColor: String,
+        screenW: Int = 0,
+        screenH: Int = 0,
+        tolerance: Int = 22,
+        matchSamplePointOnly: Boolean = false
+    ) {
+        if (rejectIfActiveMacroLocked()) return
+        val parsed = com.example.vision.ColorUtil.parseHex(hexColor) ?: return
+        val cleanHex = com.example.vision.ColorUtil.toHex(parsed)
+        val (sw, sh) = resolveScreenSize(screenW, screenH)
+        updateActiveMacro(persist = true) { macro ->
+            val base = ResolutionScaler.ensureAuthoringResolution(macro, sw, sh)
+            val t = ResolutionScaler.forMacro(base, sw, sh)
+            val (ax, ay) = if (screenX >= 0 && screenY >= 0) t.unscalePoint(screenX, screenY) else (-1 to -1)
+            val entry = com.example.data.BannedColor(
+                colorHex = cleanHex,
+                sampleX = ax,
+                sampleY = ay,
+                tolerance = tolerance.coerceIn(0, 100),
+                matchSamplePointOnly = matchSamplePointOnly && ax >= 0 && ay >= 0
+            )
+            base.updateAnyAction(actionId) { a ->
+                if (a is ImageAction) {
+                    val exists = a.bannedColors.any {
+                        it.colorHex.equals(cleanHex, ignoreCase = true) && it.sampleX == ax && it.sampleY == ay
+                    }
+                    if (exists) a else a.copy(bannedColors = a.bannedColors + entry)
+                } else a
+            }
+        }
+        ExecutionLogBus.color("⛔ Warna terlarang $cleanHex ($screenX, $screenY) ditambahkan ke aksi Deteksi Gambar.")
     }
 
     fun addStuckActionFromOverlay(ref: ContainerRef, action: Action, screenW: Int = 0, screenH: Int = 0) {
@@ -912,7 +988,7 @@ object AutomationCoordinator {
         val visited = HashSet<String>()
         fun check(m: Macro): Boolean {
             if (!visited.add(m.id)) return false
-            if (m.bannedGuardEnabled && m.bannedImages.any { it.isNotBlank() }) return true
+            if (m.hasActiveBannedGuard()) return true
             if (m.aiConfig.enabled && (m.aiConfig.detectVisualDeadlock || m.aiConfig.autoRecoverErrors) && VisionAiPluginClient.isInstalled(appCtx)) {
                 return true
             }
@@ -955,7 +1031,7 @@ object AutomationCoordinator {
     fun actionNeedsScreenCapture(macro: Macro, action: Action, dryRun: Boolean = false): Boolean {
         val localStore = store
         val visitedActions = HashSet<String>()
-        val hasBannedGuard = macro.bannedGuardEnabled && macro.bannedImages.any { it.isNotBlank() }
+        val hasBannedGuard = macro.hasActiveBannedGuard()
 
         fun checkAction(a: Action, isDry: Boolean): Boolean {
             if (!visitedActions.add("${a.id}:$isDry")) return false

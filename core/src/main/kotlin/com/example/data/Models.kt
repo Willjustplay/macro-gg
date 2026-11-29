@@ -30,13 +30,45 @@ enum class BannedImageMode(val label: String, val shortLabel: String, val descri
     AVOID_MATCH_AREA(
         "Hindari Area & Cari Target Aman",
         "Hindari & Cari Aman",
-        "Jangan klik target dekat gambar terlarang — otomatis mencari & mengalihkan klik ke gambar/objek serupa lain yang tidak dekat objek terlarang (hanya batal jika tidak ada target aman)."
+        "Jangan klik target dekat gambar/warna terlarang — otomatis mencari & mengalihkan klik ke gambar/objek serupa lain yang aman (hanya batal jika tidak ada target aman)."
     ),
     BLOCK_IF_PRESENT(
         "Batalkan Jika Muncul di Layar",
         "Blokir Layar",
-        "Jika gambar terlarang terdeteksi di mana saja pada area pencarian, langsung batalkan klik tanpa mencari target lain."
+        "Jika gambar atau warna terlarang terdeteksi di layar (atau pada titik sampelnya), langsung batalkan klik tanpa mencari target lain."
     )
+}
+
+/**
+ * Forbidden/banned color entry sampled from a point on screen (or entered as `#RRGGBB`).
+ * Works in both global [Macro.bannedColors] Guard and per-action [ImageAction.bannedColors].
+ */
+@Serializable
+data class BannedColor(
+    val id: String = newId(),
+    /** Hex color `#RRGGBB` sampled from the screen or typed manually. */
+    val colorHex: String = "#EF4444",
+    /** Optional short label (e.g. "Merah Bahaya", "Abu Non-Aktif"). */
+    val label: String = "",
+    /** Authoring X coordinate sampled on screen (-1 if manually typed). */
+    val sampleX: Int = -1,
+    /** Authoring Y coordinate sampled on screen (-1 if manually typed). */
+    val sampleY: Int = -1,
+    /** Per-channel RGB matching tolerance (0..100, default 22). */
+    val tolerance: Int = 22,
+    /**
+     * When true (and [sampleX]/[sampleY] >= 0), monitors ONLY the sampled screen coordinate
+     * instead of scanning around every target/click area — ideal for fixed HUD indicators.
+     */
+    val matchSamplePointOnly: Boolean = false
+) {
+    val hasSamplePoint: Boolean get() = sampleX >= 0 && sampleY >= 0
+
+    fun displayLabel(): String {
+        val cleanLabel = label.trim()
+        val hex = colorHex.trim().uppercase()
+        return if (cleanLabel.isNotBlank()) "$cleanLabel ($hex)" else hex
+    }
 }
 
 /** How [ImageAction] scans when multiple target images are configured ([ImageAction.allTargetImageNames]). */
@@ -539,11 +571,13 @@ data class ImageAction(
     val offsetY: Int = 0,
     /** Optional list of forbidden/banned image template names to avoid clicking. */
     val bannedImages: List<String> = emptyList(),
+    /** Optional list of forbidden/banned colors (sampled from a screen point or typed as #RRGGBB) to avoid clicking. */
+    val bannedColors: List<BannedColor> = emptyList(),
     /** Similarity threshold 0.5..1.0 for detecting [bannedImages]. */
     val bannedThreshold: Float = 0.80f,
-    /** Strategy when any image in [bannedImages] is detected on screen. */
+    /** Strategy when any image in [bannedImages] or color in [bannedColors] is detected on screen. */
     val bannedMode: BannedImageMode = BannedImageMode.AVOID_MATCH_AREA,
-    /** Safety avoidance radius (authoring px) around each detected banned image in AVOID_MATCH_AREA mode. */
+    /** Safety avoidance radius (authoring px) around each detected banned image/color in AVOID_MATCH_AREA mode. */
     val bannedAvoidRadiusPx: Int = 60,
     val thenActions: List<Action> = emptyList(),
     val foundMode: NotFoundMode = NotFoundMode.CONTINUE,
@@ -1286,15 +1320,17 @@ data class Macro(
     val stuckActions: List<Action> = emptyList(),
     /** After [stuckActions] finish: true = restart main macro from step 1, false = continue where left off. */
     val stuckRestartAfter: Boolean = true,
-    /** Always-active Banned Image Guard (like Watchdog): blocks clicking onto any image in [bannedImages] across all actions. */
+    /** Always-active Banned Image & Color Guard (like Watchdog): blocks clicking onto any image in [bannedImages] or color in [bannedColors] across all actions. */
     val bannedGuardEnabled: Boolean = false,
     /** Global list of forbidden/banned image template names blocked from being clicked anywhere in this macro. */
     val bannedImages: List<String> = emptyList(),
+    /** Global list of forbidden/banned colors (sampled from a screen point or entered as #RRGGBB) blocked across all actions. */
+    val bannedColors: List<BannedColor> = emptyList(),
     /** Similarity threshold 0.5..1.0 for detecting global [bannedImages]. */
     val bannedThreshold: Float = 0.80f,
-    /** Strategy for global [bannedImages]: AVOID_MATCH_AREA blocks clicks near/on banned image, BLOCK_IF_PRESENT blocks all clicks while visible. */
+    /** Strategy for global [bannedImages] & [bannedColors]: AVOID_MATCH_AREA avoids/redirects away from banned areas, BLOCK_IF_PRESENT blocks all clicks while visible. */
     val bannedMode: BannedImageMode = BannedImageMode.AVOID_MATCH_AREA,
-    /** Safety blocked radius (authoring px) around each global banned image in AVOID_MATCH_AREA mode. */
+    /** Safety blocked radius (authoring px) around each global banned image/color in AVOID_MATCH_AREA mode. */
     val bannedAvoidRadiusPx: Int = 60,
     /** Universal multi-account rotation & switching configuration (OCR + Auto-Scroll / Clone App / Hybrid). */
     val accountSwitch: AccountSwitchConfig = AccountSwitchConfig(),
@@ -1345,7 +1381,15 @@ data class Macro(
     val aiConfig: AiPluginConfig = AiPluginConfig(),
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()
-)
+) {
+    /** Total number of configured global banned rules (banned images + banned colors). */
+    fun totalBannedRuleCount(): Int =
+        bannedImages.count { it.isNotBlank() } + bannedColors.count { it.colorHex.isNotBlank() }
+
+    /** True when the global Banned Guard is enabled and has at least one banned image or banned color. */
+    fun hasActiveBannedGuard(): Boolean =
+        bannedGuardEnabled && totalBannedRuleCount() > 0
+}
 
 /**
  * Named group of related macros (e.g. an active macro + its passive sub-macros) that can be
@@ -1478,8 +1522,9 @@ fun Action.summary(): String {
             if (clickOnFound) {
                 append(if (clickCount > 1) " • klik ${clickCount}×" else " • klik")
             }
-            if (bannedImages.isNotEmpty()) {
-                append(" • ⛔${bannedImages.size} dilarang")
+            val banTotal = bannedImages.size + bannedColors.size
+            if (banTotal > 0) {
+                append(" • ⛔${banTotal} dilarang")
             }
         }
         is TrackObjectAction -> {

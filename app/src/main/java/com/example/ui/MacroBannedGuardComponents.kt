@@ -30,6 +30,7 @@ import androidx.compose.material.icons.automirrored.filled.AltRoute
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Colorize
 import androidx.compose.material.icons.filled.Crop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -59,7 +60,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.automation.PickedPixel
 import com.example.data.Action
+import com.example.data.BannedColor
 import com.example.data.BannedImageMode
 import com.example.data.ImageAsset
 import com.example.data.Macro
@@ -68,9 +71,11 @@ import com.example.data.branchDisplayName
 import com.example.data.branchIdOfAction
 import com.example.data.kind
 import com.example.data.newId
+import com.example.vision.ColorUtil
 import kotlin.math.roundToInt
 
 private val GUARD_RED = Color(0xFFEF4444)
+private val GUARD_PURPLE = Color(0xFF9333EA)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -78,12 +83,15 @@ internal fun MacroBannedGuardCard(
     macro: Macro,
     images: List<ImageAsset>,
     imageFolders: List<String>,
+    lastPickedPixel: PickedPixel? = null,
     onUpdateMacro: (Macro) -> Unit,
-    onCropNewBannedImage: () -> Unit
+    onCropNewBannedImage: () -> Unit,
+    onPickNewBannedColor: () -> Unit = {}
 ) {
     var radiusText by remember(macro.id, macro.bannedAvoidRadiusPx) {
         mutableStateOf(macro.bannedAvoidRadiusPx.toString())
     }
+    var manualHexText by remember(macro.id) { mutableStateOf("") }
     var folderFilter by remember(macro.id) { mutableStateOf<String?>(null) }
     val filteredImages = remember(images, folderFilter) {
         when (folderFilter) {
@@ -91,6 +99,15 @@ internal fun MacroBannedGuardCard(
             "" -> images.filter { it.folder.isBlank() }
             else -> images.filter { it.folder == folderFilter }
         }
+    }
+
+    fun addBannedColorEntry(entry: BannedColor) {
+        val exists = macro.bannedColors.any {
+            it.colorHex.equals(entry.colorHex, ignoreCase = true) &&
+                it.sampleX == entry.sampleX && it.sampleY == entry.sampleY
+        }
+        val next = if (exists) macro.bannedColors else macro.bannedColors + entry
+        onUpdateMacro(macro.copy(bannedGuardEnabled = true, bannedColors = next))
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -126,13 +143,13 @@ internal fun MacroBannedGuardCard(
                         )
                         Column {
                             Text(
-                                "Guard Banned Gambar (Selalu Aktif)",
+                                "Guard Banned Gambar & Warna (Selalu Aktif)",
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = FontWeight.Bold,
                                 color = GUARD_RED
                             )
                             Text(
-                                "Bekerja otomatis seperti Watchdog di setiap aksi (Gambar, Klik, Tahan, Cek Arah, Kejar Objek, Teks, Warna, Rekaman). Jika target dekat gambar terlarang, otomatis mencari target serupa lain yang aman sebelum memblokir.",
+                                "Bekerja otomatis seperti Watchdog di setiap aksi (Gambar, Klik, Tahan, Cek Arah, Kejar Objek, Teks, Warna, Rekaman). Jika target dekat gambar/warna terlarang, otomatis mencari target serupa lain yang aman sebelum memblokir.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -168,7 +185,7 @@ internal fun MacroBannedGuardCard(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Text("Kemiripan Deteksi Banned", style = MaterialTheme.typography.bodySmall)
+                        Text("Kemiripan Deteksi Gambar Banned", style = MaterialTheme.typography.bodySmall)
                         Text(
                             "${(macro.bannedThreshold * 100).roundToInt()}%",
                             style = MaterialTheme.typography.labelMedium,
@@ -195,7 +212,7 @@ internal fun MacroBannedGuardCard(
                                 onUpdateMacro(macro.copy(bannedAvoidRadiusPx = parsed.coerceIn(0, 500)))
                             }
                         },
-                        label = { Text("Radius blokir aman di sekitar gambar (px)") },
+                        label = { Text("Radius blokir aman di sekitar gambar/warna (px)") },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         modifier = Modifier.fillMaxWidth()
@@ -223,6 +240,222 @@ internal fun MacroBannedGuardCard(
                     Icon(Icons.Filled.Crop, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("Crop Gambar Terlarang dari Layar", fontWeight = FontWeight.SemiBold)
+                }
+
+                Button(
+                    onClick = onPickNewBannedColor,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = GUARD_PURPLE)
+                ) {
+                    Icon(Icons.Filled.Colorize, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Ambil Sampel Warna Terlarang dari Layar", fontWeight = FontWeight.SemiBold)
+                }
+
+                if (lastPickedPixel != null) {
+                    val spyColor = parseHexColorOrNull(lastPickedPixel.hexColor) ?: GUARD_RED
+                    FilledTonalButton(
+                        onClick = {
+                            addBannedColorEntry(
+                                BannedColor(
+                                    colorHex = lastPickedPixel.hexColor.uppercase(),
+                                    sampleX = lastPickedPixel.x,
+                                    sampleY = lastPickedPixel.y,
+                                    tolerance = 22
+                                )
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(14.dp)
+                                .clip(CircleShape)
+                                .background(spyColor)
+                                .border(1.dp, Color.White, CircleShape)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            "Pakai Color Spy: ${lastPickedPixel.hexColor.uppercase()} (${lastPickedPixel.x}, ${lastPickedPixel.y})",
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = manualHexText,
+                        onValueChange = { raw -> manualHexText = raw.trim().take(7) },
+                        label = { Text("Atau ketik kode warna (#RRGGBB)") },
+                        placeholder = { Text("#EF4444") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    val parsedManual = ColorUtil.parseHex(manualHexText)
+                    FilledTonalButton(
+                        enabled = parsedManual != null,
+                        onClick = {
+                            parsedManual?.let { argb ->
+                                addBannedColorEntry(BannedColor(colorHex = ColorUtil.toHex(argb)))
+                                manualHexText = ""
+                            }
+                        },
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Tambah")
+                    }
+                }
+            }
+        }
+
+        // Active Banned Colors card
+        if (macro.bannedColors.isNotEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                border = BorderStroke(1.dp, GUARD_PURPLE.copy(alpha = 0.42f))
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "Warna Aktif Diblokir (${macro.bannedColors.size})",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = GUARD_PURPLE
+                        )
+                        TextButton(
+                            onClick = { onUpdateMacro(macro.copy(bannedColors = emptyList())) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Text("Kosongkan", style = MaterialTheme.typography.labelSmall, color = GUARD_RED)
+                        }
+                    }
+
+                    macro.bannedColors.forEach { bc ->
+                        val swatch = parseHexColorOrNull(bc.colorHex) ?: GUARD_RED
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.7f),
+                            border = BorderStroke(1.dp, GUARD_PURPLE.copy(alpha = 0.28f))
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(22.dp)
+                                                .clip(CircleShape)
+                                                .background(swatch)
+                                                .border(1.5.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f), CircleShape)
+                                        )
+                                        Column {
+                                            Text(
+                                                bc.displayLabel(),
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                            Text(
+                                                if (bc.hasSamplePoint) {
+                                                    val scopeDesc = if (bc.matchSamplePointOnly) "Pantau titik (${bc.sampleX}, ${bc.sampleY}) saja" else "Sampel (${bc.sampleX}, ${bc.sampleY}) • hindari di seluruh area"
+                                                    "$scopeDesc • toleransi ±${bc.tolerance}"
+                                                } else {
+                                                    "Hindari di area target/klik • toleransi ±${bc.tolerance}"
+                                                },
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            onUpdateMacro(macro.copy(bannedColors = macro.bannedColors.filterNot { it.id == bc.id }))
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                    ) {
+                                        Text("Hapus ✕", style = MaterialTheme.typography.labelSmall, color = GUARD_RED)
+                                    }
+                                }
+
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    if (bc.hasSamplePoint) {
+                                        FilterChip(
+                                            selected = !bc.matchSamplePointOnly,
+                                            onClick = {
+                                                onUpdateMacro(
+                                                    macro.copy(
+                                                        bannedColors = macro.bannedColors.map {
+                                                            if (it.id == bc.id) it.copy(matchSamplePointOnly = false) else it
+                                                        }
+                                                    )
+                                                )
+                                            },
+                                            label = { Text("Hindari Area", style = MaterialTheme.typography.labelSmall) }
+                                        )
+                                        FilterChip(
+                                            selected = bc.matchSamplePointOnly,
+                                            onClick = {
+                                                onUpdateMacro(
+                                                    macro.copy(
+                                                        bannedColors = macro.bannedColors.map {
+                                                            if (it.id == bc.id) it.copy(matchSamplePointOnly = true) else it
+                                                        }
+                                                    )
+                                                )
+                                            },
+                                            label = { Text("Pantau Titik Saja", style = MaterialTheme.typography.labelSmall) }
+                                        )
+                                    }
+                                    listOf(12, 22, 36, 55).forEach { tol ->
+                                        FilterChip(
+                                            selected = bc.tolerance == tol,
+                                            onClick = {
+                                                onUpdateMacro(
+                                                    macro.copy(
+                                                        bannedColors = macro.bannedColors.map {
+                                                            if (it.id == bc.id) it.copy(tolerance = tol) else it
+                                                        }
+                                                    )
+                                                )
+                                            },
+                                            label = { Text("±$tol", style = MaterialTheme.typography.labelSmall) }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
