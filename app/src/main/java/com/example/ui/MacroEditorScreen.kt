@@ -1029,7 +1029,10 @@ fun MacroEditorScreen(
                 mutateActions { list ->
                     list.updateAction(imgAct.id) { cur ->
                         when (cur) {
-                            is ImageAction -> cur.copy(imageName = chosenName)
+                            is ImageAction -> cur.copy(
+                                imageName = chosenName,
+                                extraImageNames = cur.extraImageNames.filter { it != chosenName }
+                            )
                             is TrackObjectAction -> cur.copy(
                                 imageName = chosenName,
                                 extraImageNames = cur.extraImageNames.filter { it != chosenName }

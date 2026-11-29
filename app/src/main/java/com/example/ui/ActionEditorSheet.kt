@@ -378,7 +378,12 @@ fun ActionEditorSheet(
                                             shape = RoundedCornerShape(12.dp)
                                         )
                                         .background(if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f))
-                                        .clickable { draft = a.copy(imageName = asset.name) }
+                                        .clickable {
+                                            draft = a.copy(
+                                                imageName = asset.name,
+                                                extraImageNames = a.extraImageNames.filter { it != asset.name }
+                                            )
+                                        }
                                         .padding(6.dp),
                                     horizontalAlignment = Alignment.CenterHorizontally
                                 ) {
@@ -409,6 +414,13 @@ fun ActionEditorSheet(
                             }
                         }
                     }
+
+                    // ---- MULTI-IMAGE SCAN (SEQUENTIAL FALLBACK / RANDOM PROBABILITY) ----
+                    MultiImageScanEditorSection(
+                        action = a,
+                        images = images,
+                        onUpdate = { draft = it }
+                    )
 
                     // Similarity slider
                     Column {

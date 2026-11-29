@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -67,6 +68,7 @@ import com.example.data.GoToBranchAction
 import com.example.data.ImageAction
 import com.example.data.ImageAsset
 import com.example.data.MacroBranch
+import com.example.data.MultiImageScanMode
 import com.example.data.TextCompareMode
 import com.example.data.newId
 import kotlin.math.roundToInt
@@ -116,6 +118,332 @@ internal fun TargetBranchPickerRow(
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun MultiImageScanEditorSection(
+    action: ImageAction,
+    images: List<ImageAsset>,
+    onUpdate: (ImageAction) -> Unit
+) {
+    var showPicker by remember(action.id) { mutableStateOf(false) }
+    val accent = Color(0xFF06B6D4)
+    val allTargets = action.allTargetImageNames()
+    val hasMulti = allTargets.size > 1
+    val assetMap = remember(images) { images.associateBy { it.name } }
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = accent.copy(alpha = if (hasMulti) 0.10f else 0.04f),
+        border = BorderStroke(
+            1.dp,
+            accent.copy(alpha = if (hasMulti) 0.48f else 0.25f)
+        )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        Icons.Filled.Layers,
+                        contentDescription = null,
+                        tint = accent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Column {
+                        Text(
+                            "Multi-Gambar Scan (Fallback / Acak)",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = accent
+                        )
+                        Text(
+                            if (!hasMulti) "Opsional — tambah gambar lain jika gagal / terkena ban"
+                            else "${allTargets.size} gambar aktif • ${action.multiImageMode.shortLabel}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                TextButton(
+                    onClick = { showPicker = !showPicker },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        if (showPicker) "Tutup" else "+ Tambah",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = accent
+                    )
+                }
+            }
+
+            if (showPicker) {
+                val candidates = images.filter { it.name != action.imageName }
+                if (candidates.isEmpty()) {
+                    Text(
+                        "Tambahkan gambar lain ke pustaka terlebih dahulu untuk dimasukkan ke daftar Multi-Gambar.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(candidates, key = { "multi_${it.name}" }) { asset ->
+                            val chosen = asset.name in action.extraImageNames
+                            val bmp = rememberAssetThumbnail(asset.path, asset.updatedAt)
+                            Column(
+                                modifier = Modifier
+                                    .width(78.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .border(
+                                        width = if (chosen) 2.dp else 1.dp,
+                                        color = if (chosen) accent else MaterialTheme.colorScheme.outlineVariant,
+                                        shape = RoundedCornerShape(10.dp)
+                                    )
+                                    .background(
+                                        if (chosen) accent.copy(alpha = 0.18f)
+                                        else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
+                                    )
+                                    .clickable {
+                                        val next = if (chosen) {
+                                            action.extraImageNames.filter { it != asset.name }
+                                        } else {
+                                            (action.extraImageNames + asset.name).distinct().take(9)
+                                        }
+                                        onUpdate(action.copy(extraImageNames = next))
+                                    }
+                                    .padding(5.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(54.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(Color(0xFF0F172A)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    if (bmp != null) {
+                                        Image(
+                                            bitmap = bmp,
+                                            contentDescription = asset.displayName,
+                                            contentScale = ContentScale.Fit,
+                                            modifier = Modifier.size(50.dp)
+                                        )
+                                    }
+                                }
+                                Spacer(Modifier.height(3.dp))
+                                Text(
+                                    asset.displayName.removeSuffix(".png"),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (hasMulti) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    MultiImageScanMode.entries.forEach { m ->
+                        FilterChip(
+                            selected = action.multiImageMode == m,
+                            onClick = { onUpdate(action.copy(multiImageMode = m)) },
+                            label = { Text(m.shortLabel, style = MaterialTheme.typography.labelSmall) }
+                        )
+                    }
+                }
+                Text(
+                    action.multiImageMode.description,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                val totalWeight = allTargets.sumOf { action.probabilityWeightFor(it) }.coerceAtLeast(1)
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    allTargets.forEachIndexed { idx, imgName ->
+                        val isPrimary = idx == 0
+                        val asset = assetMap[imgName]
+                        val bmp = asset?.let { rememberAssetThumbnail(it.path, it.updatedAt) }
+                        val weight = action.probabilityWeightFor(imgName)
+                        val pct = ((weight * 100.0) / totalWeight).roundToInt()
+
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                            border = BorderStroke(
+                                1.dp,
+                                if (isPrimary) accent.copy(alpha = 0.55f) else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                            )
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        "#${idx + 1}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = accent
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .size(30.dp)
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(Color(0xFF0F172A)),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        if (bmp != null) {
+                                            Image(
+                                                bitmap = bmp,
+                                                contentDescription = imgName,
+                                                contentScale = ContentScale.Fit,
+                                                modifier = Modifier.size(26.dp)
+                                            )
+                                        }
+                                    }
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            imgName.substringAfterLast('/').removeSuffix(".png"),
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            if (action.multiImageMode == MultiImageScanMode.RANDOM_PROBABILITY) {
+                                                "Peluang ~$pct% (bobot $weight)"
+                                            } else {
+                                                if (isPrimary) "Prioritas utama (dicari pertama)" else "Cadangan #$idx (jika sebelumnya gagal/ban)"
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    if (idx > 0) {
+                                        IconButton(
+                                            onClick = {
+                                                val list = allTargets.toMutableList()
+                                                val prev = list[idx - 1]
+                                                list[idx - 1] = list[idx]
+                                                list[idx] = prev
+                                                onUpdate(
+                                                    action.copy(
+                                                        imageName = list.first(),
+                                                        extraImageNames = list.drop(1)
+                                                    )
+                                                )
+                                            },
+                                            modifier = Modifier.size(26.dp)
+                                        ) {
+                                            Icon(Icons.Filled.ArrowUpward, contentDescription = "Naik", modifier = Modifier.size(15.dp))
+                                        }
+                                    }
+                                    if (idx < allTargets.lastIndex) {
+                                        IconButton(
+                                            onClick = {
+                                                val list = allTargets.toMutableList()
+                                                val next = list[idx + 1]
+                                                list[idx + 1] = list[idx]
+                                                list[idx] = next
+                                                onUpdate(
+                                                    action.copy(
+                                                        imageName = list.first(),
+                                                        extraImageNames = list.drop(1)
+                                                    )
+                                                )
+                                            },
+                                            modifier = Modifier.size(26.dp)
+                                        ) {
+                                            Icon(Icons.Filled.ArrowDownward, contentDescription = "Turun", modifier = Modifier.size(15.dp))
+                                        }
+                                    }
+                                    if (!isPrimary) {
+                                        IconButton(
+                                            onClick = {
+                                                val nextProbs = action.imageProbabilities - imgName
+                                                onUpdate(
+                                                    action.copy(
+                                                        extraImageNames = action.extraImageNames.filter { it != imgName },
+                                                        imageProbabilities = nextProbs
+                                                    )
+                                                )
+                                            },
+                                            modifier = Modifier.size(26.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Filled.DeleteOutline,
+                                                contentDescription = "Hapus",
+                                                tint = Color(0xFFEF4444),
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    }
+                                }
+
+                                if (action.multiImageMode == MultiImageScanMode.RANDOM_PROBABILITY) {
+                                    Slider(
+                                        value = weight.toFloat(),
+                                        onValueChange = { raw ->
+                                            val w = raw.roundToInt().coerceIn(1, 100)
+                                            onUpdate(action.copy(imageProbabilities = action.imageProbabilities + (imgName to w)))
+                                        },
+                                        valueRange = 1f..100f
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (action.multiImageMode == MultiImageScanMode.RANDOM_PROBABILITY) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(
+                                "Fallback jika gambar terpilih gagal / ban",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                if (action.randomFallbackToOthers) "Aktif: lanjut scan gambar lain jika gambar acak pertama tidak ada/terkena ban."
+                                else "Non-aktif: hanya scan 1 gambar yang terpilih acak pada putaran ini.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = action.randomFallbackToOthers,
+                            onCheckedChange = { onUpdate(action.copy(randomFallbackToOthers = it)) }
+                        )
+                    }
+                }
+            }
         }
     }
 }

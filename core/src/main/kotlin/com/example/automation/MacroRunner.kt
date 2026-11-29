@@ -41,6 +41,7 @@ import com.example.data.LoopAction
 import com.example.data.Macro
 import com.example.data.MacroSecurity
 import com.example.data.MacroSet
+import com.example.data.MultiImageScanMode
 import com.example.data.NotFoundMode
 import com.example.data.NotifyAction
 import com.example.data.NotifyLevel
@@ -1834,17 +1835,75 @@ class MacroRunner(
         maxDurationMs: Long,
         depth: Int
     ): FlowControl {
-        if (action.imageName.isBlank()) {
+        val targetNames = action.allTargetImageNames()
+        if (targetNames.isEmpty()) {
             runtime.log(LogLevel.WARN, "Deteksi Gambar dilewati: belum ada gambar dipilih.")
             return FlowControl.NEXT
         }
-        val template = runtime.loadTemplate(action.imageName)
-        if (template == null) {
-            runtime.log(LogLevel.WARN, "Gambar '${action.imageName}' tidak ditemukan di pustaka.")
+
+        data class ScanTarget(
+            val name: String,
+            val template: PreparedTemplate,
+            val weight: Int
+        )
+
+        val loadedTargets = ArrayList<ScanTarget>(targetNames.size)
+        val missingNames = ArrayList<String>()
+        for (name in targetNames) {
+            val tpl = runtime.loadTemplate(name)
+            if (tpl != null) {
+                loadedTargets += ScanTarget(name, tpl, action.probabilityWeightFor(name))
+            } else {
+                missingNames += name
+            }
+        }
+        if (loadedTargets.isEmpty()) {
+            runtime.log(LogLevel.WARN, "Gambar '${targetNames.first()}' tidak ditemukan di pustaka.")
             return handleBranch(
                 action.elseActions, action.notFound, macro, startedAt, maxDurationMs, depth,
                 targetBranchId = action.notFoundBranchId
             )
+        }
+        if (missingNames.isNotEmpty()) {
+            runtime.log(LogLevel.WARN, "Multi-Gambar: melewati gambar yang belum ada di pustaka (${missingNames.joinToString(", ")}).")
+        }
+
+        // Determine per-execution scan order: sequential fallback OR weighted random probability draw
+        val scanTargets: List<ScanTarget> = if (loadedTargets.size > 1 && action.multiImageMode == MultiImageScanMode.RANDOM_PROBABILITY) {
+            val pool = loadedTargets.toMutableList()
+            val ordered = ArrayList<ScanTarget>(pool.size)
+            val maxPick = if (action.randomFallbackToOthers) pool.size else 1
+            while (pool.isNotEmpty() && ordered.size < maxPick) {
+                val totalW = pool.sumOf { it.weight.coerceAtLeast(1) }
+                var roll = random.nextInt(totalW)
+                var chosenIdx = 0
+                for (i in pool.indices) {
+                    roll -= pool[i].weight.coerceAtLeast(1)
+                    if (roll < 0) {
+                        chosenIdx = i
+                        break
+                    }
+                }
+                ordered += pool.removeAt(chosenIdx)
+            }
+            val totalAllW = loadedTargets.sumOf { it.weight.coerceAtLeast(1) }.coerceAtLeast(1)
+            val firstPct = ((ordered.first().weight * 100.0) / totalAllW).roundToInt()
+            val firstShort = ordered.first().name.substringAfterLast('/')
+            if (ordered.size > 1) {
+                val backupList = ordered.drop(1).joinToString(" → ") { it.name.substringAfterLast('/') }
+                runtime.log(LogLevel.IMAGE, "🎲 Multi-Gambar Acak: scan '$firstShort' ($firstPct%) dulu (cadangan: $backupList).")
+            } else {
+                runtime.log(LogLevel.IMAGE, "🎲 Multi-Gambar Acak: terpilih khusus '$firstShort' ($firstPct%).")
+            }
+            ordered
+        } else {
+            loadedTargets
+        }
+
+        val displaySummaryName = if (scanTargets.size == 1) {
+            scanTargets.first().name
+        } else {
+            "${scanTargets.size} gambar (${scanTargets.joinToString(", ") { it.name.substringAfterLast('/').removeSuffix(".png") }})"
         }
 
         // Preload any configured banned/forbidden image templates once
@@ -1856,6 +1915,8 @@ class MacroRunner(
 
         val deadline = runtime.nowMs() + action.timeoutMs.coerceAtLeast(0L)
         var matched: MatchResult? = null
+        var matchedTarget: ScanTarget = scanTargets.first()
+        var matchedTargetIdx = 0
         var bestScore = 0.0
         var usedScale = 1.0
         var sawFrame = false
@@ -1866,11 +1927,12 @@ class MacroRunner(
         var avoidedByBanCount = 0
         var skippedBannedCountForWinner = 0
         var lastBannedLabel = ""
+        val bannedSkippedTargetNames = LinkedHashSet<String>()
         var rejectedByAiDisabled = false
         var aiDisabledReason = ""
         var aiMatchedReason = ""
-        var lastMultiScaleMs = Long.MIN_VALUE / 2
-        var multiScaleCount = 0
+        val lastMultiScaleByTarget = HashMap<String, Long>()
+        val multiScaleCountByTarget = HashMap<String, Int>()
 
         data class ImageBannedScan(
             val zones: List<BannedZone>,
@@ -1939,7 +2001,7 @@ class MacroRunner(
             return ImageBannedScan(combined, blockedByPresence = false, firstBlockedLabel = combined.firstOrNull()?.imageName ?: "")
         }
 
-        suspend fun verifyNotDisabledByAi(frame: Frame, m: MatchResult, scale: Double): Boolean {
+        suspend fun verifyNotDisabledByAi(frame: Frame, target: ScanTarget, m: MatchResult, scale: Double): Boolean {
             if (!macro.aiConfig.enabled || !macro.aiConfig.guardDisabledButtons || !runtime.isAiPluginAvailable()) {
                 return true
             }
@@ -1954,7 +2016,7 @@ class MacroRunner(
                 )
             )
             val verdict = runCatching {
-                runtime.aiRefineImageMatch(frame, template, cand, action.threshold.toDouble(), macro.aiConfig)
+                runtime.aiRefineImageMatch(frame, target.template, cand, action.threshold.toDouble(), macro.aiConfig)
             }.getOrNull()
             if (verdict != null && verdict.isDisabledButton && !verdict.accepted) {
                 rejectedByAiDisabled = true
@@ -1962,7 +2024,7 @@ class MacroRunner(
                 if (runtime.isVisualDebugEnabled()) {
                     runtime.onVisualDebug(
                         VisualDebugEvent.AiVerdict(
-                            label = "Non-Aktif: ${action.imageName.substringAfterLast('/').removeSuffix(".png")}",
+                            label = "Non-Aktif: ${target.name.substringAfterLast('/').removeSuffix(".png")}",
                             accepted = false,
                             score = verdict.aiScore.toFloat(),
                             left = m.x,
@@ -1972,7 +2034,7 @@ class MacroRunner(
                         )
                     )
                 }
-                runtime.log(LogLevel.IMAGE, "🤖 AI Guard menolak '${action.imageName}' di (${m.centerX},${m.centerY}): $aiDisabledReason")
+                runtime.log(LogLevel.IMAGE, "🤖 AI Guard menolak '${target.name}' di (${m.centerX},${m.centerY}): $aiDisabledReason")
                 return false
             }
             return true
@@ -1990,25 +2052,21 @@ class MacroRunner(
                 lastScaledRegion = scaledRegion
                 val (frameOffX, frameOffY) = frameTransform.scaleDelta(action.offsetX, action.offsetY)
                 val jitterFrameMargin = frameTransform.scaleDistance(macro.jitterPx)
-                val tplKey = "${action.imageName}@${frame.width}x${frame.height}"
                 val macroKey = "${macro.id}@${frame.width}x${frame.height}"
 
-                val fastScales = ArrayList<Pair<Double, Double>>(6)
-                fun addFastScale(sx: Double, sy: Double) {
-                    if (fastScales.none { abs(it.first - sx) < 0.02 && abs(it.second - sy) < 0.02 }) {
-                        fastScales += sx to sy
+                val baseScales = ArrayList<Pair<Double, Double>>(6)
+                fun addBaseScale(sx: Double, sy: Double) {
+                    if (baseScales.none { abs(it.first - sx) < 0.02 && abs(it.second - sy) < 0.02 }) {
+                        baseScales += sx to sy
                     }
                 }
+                frameTransform.templateScaleCandidates().forEach { (sx, sy) -> addBaseScale(sx, sy) }
                 if (macro.autoScaleResolution) {
-                    discoveredTemplateScale[tplKey]?.let { addFastScale(it, it) }
-                }
-                frameTransform.templateScaleCandidates().forEach { (sx, sy) -> addFastScale(sx, sy) }
-                if (macro.autoScaleResolution) {
-                    discoveredMacroScale[macroKey]?.let { addFastScale(it, it) }
+                    discoveredMacroScale[macroKey]?.let { addBaseScale(it, it) }
                 }
 
-                // Step 1: Detect any banned/forbidden images on this frame (Global Always-Active Guard + Per-Action)
-                val banScan = scanBannedZonesOnFrame(frame, frameTransform, scaledRegion, fastScales)
+                // Step 1: Detect any banned/forbidden images ONCE per frame (shared across all scanTargets!)
+                val banScan = scanBannedZonesOnFrame(frame, frameTransform, scaledRegion, baseScales)
                 val allBannedZones = banScan.zones
                 lastFrameBannedZones = allBannedZones
                 lastFrameBlockedByPresence = banScan.blockedByPresence
@@ -2043,140 +2101,170 @@ class MacroRunner(
                 }
 
                 var skippedBannedThisFrame = 0
-                val triedUniformScales = ArrayList<Double>(fastScales.size)
-                for ((sx, sy) in fastScales) {
-                    val cand = template.scaled(sx, sy)
-                    if (cand.width > frame.width || cand.height > frame.height) continue
-                    if (abs(sx - sy) < 0.02) triedUniformScales += sx
-
-                    if (hasAnyBannedZones || aiDisabledGuardActive) {
-                        val allHits = if (scaledRegion != null &&
-                            scaledRegion.width >= cand.width &&
-                            scaledRegion.height >= cand.height
-                        ) {
-                            TemplateMatcher.findAll(
-                                frame, cand, action.threshold.toDouble(), maxResults = 48,
-                                regionLeft = scaledRegion.left, regionTop = scaledRegion.top,
-                                regionRight = scaledRegion.right, regionBottom = scaledRegion.bottom
-                            )
-                        } else {
-                            TemplateMatcher.findAll(frame, cand, action.threshold.toDouble(), maxResults = 48)
-                        }
-                        allHits.firstOrNull()?.let { if (it.score > bestScore) bestScore = it.score }
-                        val scaleAvg = (sx + sy) / 2.0
-                        var bannedSkipped = 0
-                        for (hit in allHits) {
-                            if (isNearBanned(hit)) {
-                                bannedSkipped++
-                                continue
-                            }
-                            if (!verifyNotDisabledByAi(frame, hit, scaleAvg)) continue
-                            matched = hit
-                            usedScale = scaleAvg
-                            skippedBannedThisFrame += bannedSkipped
-                            if (macro.autoScaleResolution && abs(sx - sy) < 0.02) {
-                                discoveredTemplateScale[tplKey] = sx
-                                if (abs(sx - 1.0) >= 0.02) discoveredMacroScale[macroKey] = sx
-                            }
-                            break
-                        }
-                        if (matched != null) break
-                        if (bannedSkipped > 0) {
-                            avoidedByBanCount++
-                            skippedBannedThisFrame += bannedSkipped
-                        }
-                    } else {
-                        val outcome = if (scaledRegion != null &&
-                            scaledRegion.width >= cand.width &&
-                            scaledRegion.height >= cand.height
-                        ) {
-                            TemplateMatcher.findWithStats(
-                                frame, cand, action.threshold.toDouble(),
-                                scaledRegion.left, scaledRegion.top, scaledRegion.right, scaledRegion.bottom
-                            )
-                        } else {
-                            TemplateMatcher.findWithStats(frame, cand, action.threshold.toDouble())
-                        }
-                        if (outcome.bestScore > bestScore) bestScore = outcome.bestScore
-                        if (outcome.match != null) {
-                            matched = outcome.match
-                            usedScale = (sx + sy) / 2.0
-                            if (macro.autoScaleResolution && abs(sx - sy) < 0.02) {
-                                discoveredTemplateScale[tplKey] = sx
-                                if (abs(sx - 1.0) >= 0.02) discoveredMacroScale[macroKey] = sx
-                            }
-                            break
+                for ((targetIdx, target) in scanTargets.withIndex()) {
+                    val template = target.template
+                    val tplKey = "${target.name}@${frame.width}x${frame.height}"
+                    val fastScales = ArrayList<Pair<Double, Double>>(6)
+                    fun addFastScale(sx: Double, sy: Double) {
+                        if (fastScales.none { abs(it.first - sx) < 0.02 && abs(it.second - sy) < 0.02 }) {
+                            fastScales += sx to sy
                         }
                     }
-                }
+                    if (macro.autoScaleResolution) {
+                        discoveredTemplateScale[tplKey]?.let { addFastScale(it, it) }
+                    }
+                    baseScales.forEach { (sx, sy) -> addFastScale(sx, sy) }
 
-                // Adaptive multi-scale fallback
-                if (matched == null && macro.autoScaleResolution) {
-                    val nowMs = runtime.nowMs()
-                    val msCooldown = if (discoveredMacroScale.containsKey(macroKey)) 750L else 400L
-                    if (multiScaleCount == 0 || nowMs - lastMultiScaleMs >= msCooldown) {
-                        lastMultiScaleMs = nowMs
-                        multiScaleCount++
-                        val validRegion = scaledRegion?.takeIf {
-                            it.width >= (template.width * 0.5).toInt().coerceAtLeast(8) &&
-                                it.height >= (template.height * 0.5).toInt().coerceAtLeast(8)
-                        }
-                        val rLeft = validRegion?.left ?: 0
-                        val rTop = validRegion?.top ?: 0
-                        val rRight = validRegion?.right ?: frame.width
-                        val rBottom = validRegion?.bottom ?: frame.height
-                        val ms = TemplateMatcher.findMultiScale(
-                            frame = frame,
-                            template = template,
-                            threshold = action.threshold.toDouble(),
-                            regionLeft = rLeft,
-                            regionTop = rTop,
-                            regionRight = rRight,
-                            regionBottom = rBottom,
-                            skipScales = triedUniformScales
-                        )
-                        if (ms.bestScore > bestScore) bestScore = ms.bestScore
-                        val firstMsHit = ms.match
-                        if (firstMsHit != null) {
-                            if (!isNearBanned(firstMsHit) && verifyNotDisabledByAi(frame, firstMsHit, ms.bestScale)) {
-                                matched = firstMsHit
-                                usedScale = ms.bestScale
-                                discoveredTemplateScale[tplKey] = ms.bestScale
-                                discoveredMacroScale[macroKey] = ms.bestScale
+                    var targetHit: MatchResult? = null
+                    var targetScale = 1.0
+                    var targetBannedSkipped = 0
+                    val triedUniformScales = ArrayList<Double>(fastScales.size)
+
+                    for ((sx, sy) in fastScales) {
+                        val cand = template.scaled(sx, sy)
+                        if (cand.width > frame.width || cand.height > frame.height) continue
+                        if (abs(sx - sy) < 0.02) triedUniformScales += sx
+
+                        if (hasAnyBannedZones || aiDisabledGuardActive) {
+                            val allHits = if (scaledRegion != null &&
+                                scaledRegion.width >= cand.width &&
+                                scaledRegion.height >= cand.height
+                            ) {
+                                TemplateMatcher.findAll(
+                                    frame, cand, action.threshold.toDouble(), maxResults = 48,
+                                    regionLeft = scaledRegion.left, regionTop = scaledRegion.top,
+                                    regionRight = scaledRegion.right, regionBottom = scaledRegion.bottom
+                                )
                             } else {
-                                // Best multi-scale hit was near a banned image or disabled — search ALL
-                                // similar copies at ms.bestScale so we click a safe copy instead of canceling!
-                                if (isNearBanned(firstMsHit)) {
-                                    avoidedByBanCount++
-                                    skippedBannedThisFrame++
+                                TemplateMatcher.findAll(frame, cand, action.threshold.toDouble(), maxResults = 48)
+                            }
+                            allHits.firstOrNull()?.let { if (it.score > bestScore) bestScore = it.score }
+                            val scaleAvg = (sx + sy) / 2.0
+                            var bannedSkipped = 0
+                            for (hit in allHits) {
+                                if (isNearBanned(hit)) {
+                                    bannedSkipped++
+                                    continue
                                 }
-                                val scaledCand = template.scaled(ms.bestScale, ms.bestScale)
-                                if (scaledCand.width <= (rRight - rLeft) && scaledCand.height <= (rBottom - rTop)) {
-                                    val allMsHits = TemplateMatcher.findAll(
-                                        frame = frame,
-                                        template = scaledCand,
-                                        threshold = action.threshold.toDouble(),
-                                        maxResults = 48,
-                                        regionLeft = rLeft,
-                                        regionTop = rTop,
-                                        regionRight = rRight,
-                                        regionBottom = rBottom
-                                    )
-                                    for (hit in allMsHits) {
-                                        if (isNearBanned(hit)) {
-                                            skippedBannedThisFrame++
-                                            continue
+                                if (!verifyNotDisabledByAi(frame, target, hit, scaleAvg)) continue
+                                targetHit = hit
+                                targetScale = scaleAvg
+                                targetBannedSkipped += bannedSkipped
+                                if (macro.autoScaleResolution && abs(sx - sy) < 0.02) {
+                                    discoveredTemplateScale[tplKey] = sx
+                                    if (abs(sx - 1.0) >= 0.02) discoveredMacroScale[macroKey] = sx
+                                }
+                                break
+                            }
+                            if (targetHit != null) break
+                            if (bannedSkipped > 0) {
+                                avoidedByBanCount++
+                                targetBannedSkipped += bannedSkipped
+                            }
+                        } else {
+                            val outcome = if (scaledRegion != null &&
+                                scaledRegion.width >= cand.width &&
+                                scaledRegion.height >= cand.height
+                            ) {
+                                TemplateMatcher.findWithStats(
+                                    frame, cand, action.threshold.toDouble(),
+                                    scaledRegion.left, scaledRegion.top, scaledRegion.right, scaledRegion.bottom
+                                )
+                            } else {
+                                TemplateMatcher.findWithStats(frame, cand, action.threshold.toDouble())
+                            }
+                            if (outcome.bestScore > bestScore) bestScore = outcome.bestScore
+                            if (outcome.match != null) {
+                                targetHit = outcome.match
+                                targetScale = (sx + sy) / 2.0
+                                if (macro.autoScaleResolution && abs(sx - sy) < 0.02) {
+                                    discoveredTemplateScale[tplKey] = sx
+                                    if (abs(sx - 1.0) >= 0.02) discoveredMacroScale[macroKey] = sx
+                                }
+                                break
+                            }
+                        }
+                    }
+
+                    // Adaptive multi-scale fallback for this target
+                    if (targetHit == null && macro.autoScaleResolution) {
+                        val nowMs = runtime.nowMs()
+                        val prevMsAt = lastMultiScaleByTarget[target.name] ?: (Long.MIN_VALUE / 2)
+                        val prevCount = multiScaleCountByTarget[target.name] ?: 0
+                        val msCooldown = if (discoveredMacroScale.containsKey(macroKey)) 750L else 400L
+                        if (prevCount == 0 || nowMs - prevMsAt >= msCooldown) {
+                            lastMultiScaleByTarget[target.name] = nowMs
+                            multiScaleCountByTarget[target.name] = prevCount + 1
+                            val validRegion = scaledRegion?.takeIf {
+                                it.width >= (template.width * 0.5).toInt().coerceAtLeast(8) &&
+                                    it.height >= (template.height * 0.5).toInt().coerceAtLeast(8)
+                            }
+                            val rLeft = validRegion?.left ?: 0
+                            val rTop = validRegion?.top ?: 0
+                            val rRight = validRegion?.right ?: frame.width
+                            val rBottom = validRegion?.bottom ?: frame.height
+                            val ms = TemplateMatcher.findMultiScale(
+                                frame = frame,
+                                template = template,
+                                threshold = action.threshold.toDouble(),
+                                regionLeft = rLeft,
+                                regionTop = rTop,
+                                regionRight = rRight,
+                                regionBottom = rBottom,
+                                skipScales = triedUniformScales
+                            )
+                            if (ms.bestScore > bestScore) bestScore = ms.bestScore
+                            val firstMsHit = ms.match
+                            if (firstMsHit != null) {
+                                if (!isNearBanned(firstMsHit) && verifyNotDisabledByAi(frame, target, firstMsHit, ms.bestScale)) {
+                                    targetHit = firstMsHit
+                                    targetScale = ms.bestScale
+                                    discoveredTemplateScale[tplKey] = ms.bestScale
+                                    discoveredMacroScale[macroKey] = ms.bestScale
+                                } else {
+                                    if (isNearBanned(firstMsHit)) {
+                                        avoidedByBanCount++
+                                        targetBannedSkipped++
+                                    }
+                                    val scaledCand = template.scaled(ms.bestScale, ms.bestScale)
+                                    if (scaledCand.width <= (rRight - rLeft) && scaledCand.height <= (rBottom - rTop)) {
+                                        val allMsHits = TemplateMatcher.findAll(
+                                            frame = frame,
+                                            template = scaledCand,
+                                            threshold = action.threshold.toDouble(),
+                                            maxResults = 48,
+                                            regionLeft = rLeft,
+                                            regionTop = rTop,
+                                            regionRight = rRight,
+                                            regionBottom = rBottom
+                                        )
+                                        for (hit in allMsHits) {
+                                            if (isNearBanned(hit)) {
+                                                targetBannedSkipped++
+                                                continue
+                                            }
+                                            if (!verifyNotDisabledByAi(frame, target, hit, ms.bestScale)) continue
+                                            targetHit = hit
+                                            targetScale = ms.bestScale
+                                            discoveredTemplateScale[tplKey] = ms.bestScale
+                                            discoveredMacroScale[macroKey] = ms.bestScale
+                                            break
                                         }
-                                        if (!verifyNotDisabledByAi(frame, hit, ms.bestScale)) continue
-                                        matched = hit
-                                        usedScale = ms.bestScale
-                                        discoveredTemplateScale[tplKey] = ms.bestScale
-                                        discoveredMacroScale[macroKey] = ms.bestScale
-                                        break
                                     }
                                 }
                             }
                         }
+                    }
+
+                    skippedBannedThisFrame += targetBannedSkipped
+                    if (targetHit != null) {
+                        matched = targetHit
+                        matchedTarget = target
+                        matchedTargetIdx = targetIdx
+                        usedScale = targetScale
+                        break
+                    } else if (targetBannedSkipped > 0) {
+                        bannedSkippedTargetNames += target.name
                     }
                 }
 
@@ -2194,7 +2282,7 @@ class MacroRunner(
         if (matched == null &&
             aiFrame != null &&
             !lastFrameBlockedByPresence &&
-            (!rejectedByAiDisabled || avoidedByBanCount > 0) &&
+            (!rejectedByAiDisabled || avoidedByBanCount > 0 || scanTargets.size > 1) &&
             macro.aiConfig.enabled &&
             macro.aiConfig.enhanceImageDetection &&
             runtime.isAiPluginAvailable()
@@ -2207,36 +2295,40 @@ class MacroRunner(
             val rRight = lastScaledRegion?.right ?: aiFrame.width
             val rBottom = lastScaledRegion?.bottom ?: aiFrame.height
             val minCandScore = (action.threshold.toDouble() - 0.32).coerceIn(0.32, 0.72)
-            val rawCands = if (rRight - rLeft >= template.width && rBottom - rTop >= template.height) {
-                TemplateMatcher.findAll(
-                    frame = aiFrame,
-                    template = template,
-                    threshold = minCandScore,
-                    maxResults = 32,
-                    regionLeft = rLeft,
-                    regionTop = rTop,
-                    regionRight = rRight,
-                    regionBottom = rBottom
-                )
-            } else emptyList()
 
-            // Filter out ALL candidates near banned zones BEFORE sending to AI so AI rescues a safe copy!
-            val safeRawCands = rawCands.filter { c ->
-                val hit = findMatchOrClickBannedZone(
-                    match = c,
-                    clickFrameX = if (action.clickOnFound) c.centerX + aiFrameOffX else null,
-                    clickFrameY = if (action.clickOnFound) c.centerY + aiFrameOffY else null,
-                    zones = lastFrameBannedZones,
-                    jitterMarginPx = if (action.clickOnFound) aiJitterMargin else 0
-                )
-                if (hit != null) {
-                    lastBannedLabel = hit.imageName
-                    avoidedByBanCount++
-                    false
-                } else true
-            }.take(5)
+            for ((targetIdx, target) in scanTargets.withIndex()) {
+                val tpl = target.template
+                val rawCands = if (rRight - rLeft >= tpl.width && rBottom - rTop >= tpl.height) {
+                    TemplateMatcher.findAll(
+                        frame = aiFrame,
+                        template = tpl,
+                        threshold = minCandScore,
+                        maxResults = 32,
+                        regionLeft = rLeft,
+                        regionTop = rTop,
+                        regionRight = rRight,
+                        regionBottom = rBottom
+                    )
+                } else emptyList()
 
-            if (safeRawCands.isNotEmpty()) {
+                // Filter out ALL candidates near banned zones BEFORE sending to AI so AI rescues a safe copy!
+                val safeRawCands = rawCands.filter { c ->
+                    val hit = findMatchOrClickBannedZone(
+                        match = c,
+                        clickFrameX = if (action.clickOnFound) c.centerX + aiFrameOffX else null,
+                        clickFrameY = if (action.clickOnFound) c.centerY + aiFrameOffY else null,
+                        zones = lastFrameBannedZones,
+                        jitterMarginPx = if (action.clickOnFound) aiJitterMargin else 0
+                    )
+                    if (hit != null) {
+                        lastBannedLabel = hit.imageName
+                        avoidedByBanCount++
+                        bannedSkippedTargetNames += target.name
+                        false
+                    } else true
+                }.take(5)
+
+                if (safeRawCands.isEmpty()) continue
                 val aiCands = safeRawCands.map { c ->
                     AiMatchCandidate(
                         x = c.x,
@@ -2248,13 +2340,13 @@ class MacroRunner(
                     )
                 }
                 val verdict = runCatching {
-                    runtime.aiRefineImageMatch(aiFrame, template, aiCands, action.threshold.toDouble(), macro.aiConfig)
+                    runtime.aiRefineImageMatch(aiFrame, tpl, aiCands, action.threshold.toDouble(), macro.aiConfig)
                 }.getOrNull()
                 if (verdict != null) {
                     if (runtime.isVisualDebugEnabled()) {
                         runtime.onVisualDebug(
                             VisualDebugEvent.AiVerdict(
-                                label = action.imageName.substringAfterLast('/').removeSuffix(".png"),
+                                label = target.name.substringAfterLast('/').removeSuffix(".png"),
                                 accepted = verdict.accepted,
                                 score = verdict.aiScore.toFloat(),
                                 left = verdict.bestX,
@@ -2281,12 +2373,16 @@ class MacroRunner(
                         )
                         if (bannedCheck == null) {
                             matched = candidateMatch
+                            matchedTarget = target
+                            matchedTargetIdx = targetIdx
                             aiMatchedReason = verdict.reason
                             if (verdict.aiScore > bestScore) bestScore = verdict.aiScore
                             if (avoidedByBanCount > 0) skippedBannedCountForWinner = avoidedByBanCount
+                            break
                         } else {
                             lastBannedLabel = bannedCheck.imageName
                             avoidedByBanCount++
+                            bannedSkippedTargetNames += target.name
                         }
                     } else if (verdict.isDisabledButton) {
                         rejectedByAiDisabled = true
@@ -2297,23 +2393,35 @@ class MacroRunner(
         }
 
         if (matched != null) {
+            val winName = matchedTarget.name
             val pct = (matched.score * 100).toInt()
             val scaleSuffix = if (abs(usedScale - 1.0) >= 0.02) " (skala ${(usedScale * 100).toInt()}%)" else ""
             val aiSuffix = if (aiMatchedReason.isNotBlank()) " [🤖 AI: $aiMatchedReason]" else ""
-            if (skippedBannedCountForWinner > 0 && lastBannedLabel.isNotBlank()) {
+            if (scanTargets.size > 1 && matchedTargetIdx > 0) {
+                val firstImg = scanTargets.first().name.substringAfterLast('/')
+                val reasonTag = if (bannedSkippedTargetNames.isNotEmpty() && lastBannedLabel.isNotBlank()) {
+                    "gagal/kena ban ('$lastBannedLabel')"
+                } else {
+                    "tidak ditemukan"
+                }
                 runtime.log(
                     LogLevel.IMAGE,
-                    "🛡️ Guard Banned ('$lastBannedLabel'): melewati $skippedBannedCountForWinner kandidat dekat objek terlarang → target serupa aman '${action.imageName}' di (${matched.centerX},${matched.centerY}) $pct%$scaleSuffix$aiSuffix"
+                    "🔄 Multi-Gambar Fallback: '$firstImg' $reasonTag → cocok '$winName' (#${matchedTargetIdx + 1}/${scanTargets.size}) di (${matched.centerX},${matched.centerY}) $pct%$scaleSuffix$aiSuffix"
+                )
+            } else if (skippedBannedCountForWinner > 0 && lastBannedLabel.isNotBlank()) {
+                runtime.log(
+                    LogLevel.IMAGE,
+                    "🛡️ Guard Banned ('$lastBannedLabel'): melewati $skippedBannedCountForWinner kandidat dekat objek terlarang → target serupa aman '$winName' di (${matched.centerX},${matched.centerY}) $pct%$scaleSuffix$aiSuffix"
                 )
             } else {
-                runtime.log(LogLevel.IMAGE, "Ditemukan '${action.imageName}' di (${matched.centerX},${matched.centerY}) $pct%$scaleSuffix$aiSuffix")
+                runtime.log(LogLevel.IMAGE, "Ditemukan '$winName' di (${matched.centerX},${matched.centerY}) $pct%$scaleSuffix$aiSuffix")
             }
-            runtime.onMatchFound(matched, "${action.imageName} $pct%")
+            runtime.onMatchFound(matched, "$winName $pct%")
             if (runtime.isVisualDebugEnabled() && aiMatchedReason.isBlank()) {
                 val clickTransform = ResolutionScaler.forMacro(macro, runtime.screenWidth, runtime.screenHeight)
                 runtime.onVisualDebug(
                     VisualDebugEvent.ImageCheck(
-                        label = action.imageName.substringAfterLast('/').removeSuffix(".png"),
+                        label = winName.substringAfterLast('/').removeSuffix(".png"),
                         found = true,
                         score = matched.score.toFloat(),
                         threshold = action.threshold,
@@ -2333,7 +2441,7 @@ class MacroRunner(
                 val intervalMs = action.clickIntervalMs.coerceIn(0L, 5000L)
                 val durationMs = action.clickDurationMs.coerceIn(10L, 2000L)
                 if (taps > 1) {
-                    runtime.log(LogLevel.ACTION, "Klik berulang gambar '${action.imageName}' ${taps}× (jeda ${intervalMs}ms).")
+                    runtime.log(LogLevel.ACTION, "Klik berulang gambar '$winName' ${taps}× (jeda ${intervalMs}ms).")
                 }
                 val liveW = runtime.screenWidth.coerceAtLeast(1)
                 val liveH = runtime.screenHeight.coerceAtLeast(1)
@@ -2354,9 +2462,13 @@ class MacroRunner(
                     if (freshBan?.blockedByPresence == true) {
                         null
                     } else {
-                        val candTpl = template.scaled(usedScale, usedScale)
-                        val altHits = if (candTpl.width <= freshFrame.width && candTpl.height <= freshFrame.height) {
-                            if (sr != null && sr.width >= candTpl.width && sr.height >= candTpl.height) {
+                        // Try winning template first, then fall back across remaining multi-scan targets!
+                        val candidateOrder = listOf(matchedTarget) + scanTargets.filter { it.name != matchedTarget.name }
+                        var foundSafe: SafeScreenTarget? = null
+                        for (ct in candidateOrder) {
+                            val candTpl = ct.template.scaled(usedScale, usedScale)
+                            if (candTpl.width > freshFrame.width || candTpl.height > freshFrame.height) continue
+                            val altHits = if (sr != null && sr.width >= candTpl.width && sr.height >= candTpl.height) {
                                 TemplateMatcher.findAll(
                                     freshFrame, candTpl, action.threshold.toDouble(), maxResults = 48,
                                     regionLeft = sr.left, regionTop = sr.top,
@@ -2365,17 +2477,19 @@ class MacroRunner(
                             } else {
                                 TemplateMatcher.findAll(freshFrame, candTpl, action.threshold.toDouble(), maxResults = 48)
                             }
-                        } else emptyList()
-                        val safe = altHits.firstOrNull { h ->
-                            findMatchOrClickBannedZone(h, h.centerX + fOx, h.centerY + fOy, combinedZones) == null
+                            val safe = altHits.firstOrNull { h ->
+                                findMatchOrClickBannedZone(h, h.centerX + fOx, h.centerY + fOy, combinedZones) == null
+                            }
+                            if (safe != null) {
+                                val sx = safe.centerX + ox
+                                val sy = safe.centerY + oy
+                                clickTargetX = sx
+                                clickTargetY = sy
+                                foundSafe = SafeScreenTarget(sx.coerceIn(1, liveW - 2), sy.coerceIn(1, liveH - 2), safe.score)
+                                break
+                            }
                         }
-                        if (safe != null) {
-                            val sx = safe.centerX + ox
-                            val sy = safe.centerY + oy
-                            clickTargetX = sx
-                            clickTargetY = sy
-                            SafeScreenTarget(sx.coerceIn(1, liveW - 2), sy.coerceIn(1, liveH - 2), safe.score)
-                        } else null
+                        foundSafe
                     }
                 }
                 for (t in 0 until taps) {
@@ -2386,7 +2500,7 @@ class MacroRunner(
                             x = clickTargetX,
                             y = clickTargetY,
                             durationMs = durationMs,
-                            label = action.imageName.substringAfterLast('/').removeSuffix(".png"),
+                            label = winName.substringAfterLast('/').removeSuffix(".png"),
                             safeAlternativeFinder = altFinder
                         )
                     ) {
@@ -2413,7 +2527,7 @@ class MacroRunner(
                     ?: Region(24, 120, (runtime.screenWidth - 24).coerceAtLeast(100), (runtime.screenHeight - 120).coerceAtLeast(100))
                 runtime.onVisualDebug(
                     VisualDebugEvent.ImageCheck(
-                        label = action.imageName.substringAfterLast('/').removeSuffix(".png"),
+                        label = displaySummaryName.substringAfterLast('/').removeSuffix(".png"),
                         found = false,
                         score = bestScore.toFloat().coerceIn(0f, 1f),
                         threshold = action.threshold,
@@ -2426,13 +2540,13 @@ class MacroRunner(
                 )
             }
             if (!sawFrame) {
-                runtime.log(LogLevel.WARN, "Deteksi '${action.imageName}' gagal: Tangkap Layar belum aktif / belum ada frame.")
+                runtime.log(LogLevel.WARN, "Deteksi '$displaySummaryName' gagal: Tangkap Layar belum aktif / belum ada frame.")
             } else if (rejectedByAiDisabled) {
-                runtime.log(LogLevel.IMAGE, "🤖 AI menolak '${action.imageName}' karena $aiDisabledReason.")
+                runtime.log(LogLevel.IMAGE, "🤖 AI menolak '$displaySummaryName' karena $aiDisabledReason.")
             } else if (avoidedByBanCount > 0) {
-                runtime.log(LogLevel.IMAGE, "⛔ Klik '${action.imageName}' dihindari karena gambar terlarang '$lastBannedLabel' terdeteksi.")
+                runtime.log(LogLevel.IMAGE, "⛔ Klik '$displaySummaryName' dihindari karena gambar terlarang '$lastBannedLabel' terdeteksi.")
             } else {
-                runtime.log(LogLevel.IMAGE, "Gambar '${action.imageName}' belum cocok (maks $maxPct% < $reqPct%).")
+                runtime.log(LogLevel.IMAGE, "Gambar '$displaySummaryName' belum cocok (maks $maxPct% < $reqPct%).")
             }
 
             // Tier 2/3 AI Error & Popup Diagnosis on missing image
@@ -2448,7 +2562,7 @@ class MacroRunner(
                     val diag = diagnoseScreenWithAi(
                         frame = aiFrame,
                         macro = macro,
-                        actionLabel = "Cari Gambar '${action.imageName}'",
+                        actionLabel = "Cari Gambar '$displaySummaryName'",
                         allowCloud = !singleActionDryRun && macro.aiConfig.cloudFallbackEnabled
                     )
                     if (diag != null && diag.hasIssue) {

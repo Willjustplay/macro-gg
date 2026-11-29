@@ -743,9 +743,21 @@ class LocalStore(context: Context) {
             when (a) {
                 is ImageAction -> {
                     val primary = if (normalizeImageName(a.imageName) == oldNormalized) newNormalized else a.imageName
+                    val extras = a.extraImageNames.map { if (normalizeImageName(it) == oldNormalized) newNormalized else it }
+                    val probs = if (a.imageProbabilities.isEmpty()) a.imageProbabilities else {
+                        a.imageProbabilities.entries.associate { (k, v) ->
+                            val nk = if (normalizeImageName(k) == oldNormalized) newNormalized else k
+                            nk to v
+                        }
+                    }
                     val banned = a.bannedImages.map { if (normalizeImageName(it) == oldNormalized) newNormalized else it }
-                    if (primary != a.imageName || banned != a.bannedImages) {
-                        a.copy(imageName = primary, bannedImages = banned)
+                    if (primary != a.imageName || extras != a.extraImageNames || probs != a.imageProbabilities || banned != a.bannedImages) {
+                        a.copy(
+                            imageName = primary,
+                            extraImageNames = extras,
+                            imageProbabilities = probs,
+                            bannedImages = banned
+                        )
                     } else a
                 }
                 is TrackObjectAction -> {

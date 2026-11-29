@@ -39,6 +39,21 @@ enum class BannedImageMode(val label: String, val shortLabel: String, val descri
     )
 }
 
+/** How [ImageAction] scans when multiple target images are configured ([ImageAction.allTargetImageNames]). */
+@Serializable
+enum class MultiImageScanMode(val label: String, val shortLabel: String, val description: String) {
+    SEQUENTIAL_FALLBACK(
+        "Berurutan (Fallback jika gagal / banned)",
+        "Berurutan",
+        "Scan gambar #1 terlebih dahulu; jika tidak ditemukan atau terkena Ban Gambar, otomatis lanjut mencari gambar berikutnya."
+    ),
+    RANDOM_PROBABILITY(
+        "Acak Probabilitas (Pilih Salah Satu)",
+        "Acak Probabilitas",
+        "Memilih gambar secara acak berdasarkan bobot probabilitas; jika gambar terpilih gagal atau terkena ban, dapat otomatis lanjut ke gambar lain."
+    )
+}
+
 /** How [GoToBranchAction] routes execution to a named sequence branch. */
 @Serializable
 enum class BranchNavigationMode(val label: String, val shortLabel: String, val description: String) {
@@ -487,6 +502,25 @@ data class ImageAction(
     override val chancePercent: Int = 100,
     /** File name of the template inside the image library (e.g. "tombol_ok.png"). */
     val imageName: String,
+    /**
+     * Optional additional target image names scanned by this single action (up to 9 extras = 10 total).
+     * Behavior is controlled by [multiImageMode]: sequential fallback or weighted random probability.
+     */
+    val extraImageNames: List<String> = emptyList(),
+    /** Scan strategy when multiple target images are configured. */
+    val multiImageMode: MultiImageScanMode = MultiImageScanMode.SEQUENTIAL_FALLBACK,
+    /**
+     * Relative probability weights (1..100) per image name in [MultiImageScanMode.RANDOM_PROBABILITY] mode.
+     * Any image missing from this map defaults to equal weight (100).
+     */
+    val imageProbabilities: Map<String, Int> = emptyMap(),
+    /**
+     * In [MultiImageScanMode.RANDOM_PROBABILITY] mode:
+     * - true (default): if the randomly chosen image is not found or blocked by Banned Guard,
+     *   automatically continue scanning the remaining images in weighted random order.
+     * - false: strictly scan ONLY the single randomly chosen image for this execution.
+     */
+    val randomFallbackToOthers: Boolean = true,
     /** Similarity 0.5..1.0 (normalized cross-correlation). */
     val threshold: Float = 0.80f,
     /** Keep searching up to this long. 0 = check only once. */
@@ -520,6 +554,14 @@ data class ImageAction(
     /** Target branch ID when [notFound] is SWITCH_BRANCH or CALL_BRANCH_RETURN (empty = Jalur Utama). */
     val notFoundBranchId: String = ""
 ) : Action() {
+    /** Ordered distinct non-blank target image list: primary [imageName] followed by [extraImageNames]. */
+    fun allTargetImageNames(): List<String> =
+        (listOf(imageName) + extraImageNames).map { it.trim() }.filter { it.isNotBlank() }.distinct().take(10)
+
+    /** Relative probability weight (1..100) for [name] in [MultiImageScanMode.RANDOM_PROBABILITY] mode. */
+    fun probabilityWeightFor(name: String): Int =
+        (imageProbabilities[name] ?: 100).coerceIn(1, 100)
+
     override fun withEnabled(value: Boolean) = copy(enabled = value)
     override fun withChancePercent(value: Int) = copy(chancePercent = value.coerceIn(0, 100))
     override fun withNewIds() = copy(
@@ -1425,7 +1467,14 @@ fun Action.summary(): String {
         is ZoomAction -> (if (zoomIn) "Zoom In" else "Zoom Out") + " ($cx,$cy) ${distancePx}px"
         is WaitAction -> "${durationMs}ms" + if (randomMs > 0) " +acak ${randomMs}ms" else ""
         is ImageAction -> buildString {
-            append("${imageName.substringAfterLast('/').ifBlank { "(belum dipilih)" }} • ${(threshold * 100).toInt()}%")
+            val allImgs = allTargetImageNames()
+            val primary = allImgs.firstOrNull()?.substringAfterLast('/') ?: "(belum dipilih)"
+            append(primary)
+            if (allImgs.size > 1) {
+                val modeBadge = if (multiImageMode == MultiImageScanMode.RANDOM_PROBABILITY) "🎲" else "→"
+                append(" +${allImgs.size - 1} ($modeBadge)")
+            }
+            append(" • ${(threshold * 100).toInt()}%")
             if (clickOnFound) {
                 append(if (clickCount > 1) " • klik ${clickCount}×" else " • klik")
             }

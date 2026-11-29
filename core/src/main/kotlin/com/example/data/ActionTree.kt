@@ -334,7 +334,7 @@ fun Macro.imageNames(): Set<String> = buildSet {
     for (a in allActionsSequence()) {
         when (a) {
             is ImageAction -> {
-                if (a.imageName.isNotBlank()) add(a.imageName)
+                a.allTargetImageNames().forEach { add(it) }
                 a.bannedImages.filter { it.isNotBlank() }.forEach { add(it) }
             }
             is TrackObjectAction -> a.allTemplateNames().forEach { add(it) }

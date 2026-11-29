@@ -49,6 +49,7 @@ import com.example.data.LoopAction
 import com.example.data.Macro
 import com.example.data.MacroBranch
 import com.example.data.MacroSecurity
+import com.example.data.MultiImageScanMode
 import com.example.data.NotFoundMode
 import com.example.data.RecentsSwipeDirection
 import com.example.data.RecordAction
@@ -2599,31 +2600,202 @@ class OverlayMacroSettingsView(
 
             is ImageAction -> {
                 var selectedImg = action.imageName
+                val extraImgs = action.extraImageNames.toMutableList()
+                var multiMode = action.multiImageMode
+                val probWeights = action.imageProbabilities.toMutableMap()
+                var randomFallback = action.randomFallbackToOthers
                 var threshold = action.threshold
                 var foundMode = action.foundMode
                 var notFoundMode = action.notFound
                 var bannedMode = action.bannedMode
 
-                // Crop new & Re-crop existing buttons
+                // Crop primary, crop extra multi-scan image, & re-crop buttons
                 val cropRow = LinearLayout(context).apply {
                     orientation = HORIZONTAL
                     layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) }
                 }
-                cropRow.addView(makeBtn("✂ Crop Baru", "#0F766E", marginEndDp = 6) {
+                cropRow.addView(makeBtn("✂ Crop Utama", "#0F766E", marginEndDp = 5) {
                     onCropForImageAction(action.id)
-                }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
-                if (selectedImg.isNotBlank() && store.imageFile(selectedImg).exists()) {
-                    cropRow.addView(makeBtn("✂ Potong Ulang", "#0284C7") {
-                        onRecropExistingImage(selectedImg)
-                    }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-                }
+                }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(5) })
+                cropRow.addView(makeBtn("+ ✂ Gambar Lain", "#0891B2", marginEndDp = 0) {
+                    onCropExtraFrameForTrackAction(action.id)
+                }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
                 bodyContainer.addView(cropRow)
+                if (selectedImg.isNotBlank() && store.imageFile(selectedImg).exists()) {
+                    bodyContainer.addView(makeBtn("✂ Potong Ulang Gambar Utama", "#0284C7", marginEndDp = 0) {
+                        onRecropExistingImage(selectedImg)
+                    }.apply {
+                        layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) }
+                    })
+                }
 
-                // Visual folder-aware thumbnail picker
+                lateinit var refreshMultiSection: () -> Unit
+
+                // Visual folder-aware thumbnail picker for primary image
                 addVisualImageSelector(
                     initialSelected = selectedImg,
-                    onSelect = { selectedImg = it }
+                    onSelect = {
+                        selectedImg = it
+                        extraImgs.remove(it)
+                        refreshMultiSection()
+                    }
                 )
+
+                // Multi-Image Scan (Sequential Fallback / Weighted Random Probability)
+                val multiContainer = LinearLayout(context).apply {
+                    orientation = VERTICAL
+                    setPadding(dp(8), dp(6), dp(8), dp(6))
+                    background = GradientDrawable().apply {
+                        setColor(Color.parseColor("#0B2530"))
+                        cornerRadius = dp(8).toFloat()
+                        setStroke(dp(1), Color.parseColor("#0891B2"))
+                    }
+                    layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = dp(8)
+                    }
+                }
+                var showExtraLibPicker = false
+                refreshMultiSection = {
+                    multiContainer.removeAllViews()
+                    val allTargets = (listOf(selectedImg) + extraImgs).map { it.trim() }.filter { it.isNotBlank() }.distinct().take(10)
+                    val headerRow = LinearLayout(context).apply {
+                        orientation = HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                    }
+                    headerRow.addView(TextView(context).apply {
+                        text = "🧩 Multi-Gambar Scan (${allTargets.size}/10)"
+                        setTextColor(Color.parseColor("#67E8F9"))
+                        textSize = 11f
+                        typeface = Typeface.DEFAULT_BOLD
+                        layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+                    })
+                    headerRow.addView(makeSmallIconBtn(if (showExtraLibPicker) "Tutup" else "+ Pustaka", "#155E75", marginEndDp = 0) {
+                        showExtraLibPicker = !showExtraLibPicker
+                        refreshMultiSection()
+                    })
+                    multiContainer.addView(headerRow)
+
+                    if (showExtraLibPicker) {
+                        val libAssets = store.images.value.filter { it.name != selectedImg }
+                        if (libAssets.isEmpty()) {
+                            multiContainer.addView(TextView(context).apply {
+                                text = "Belum ada gambar lain di pustaka. Gunakan '+ ✂ Gambar Lain' di atas."
+                                setTextColor(Color.parseColor("#94A3B8"))
+                                textSize = 10f
+                                setPadding(0, dp(4), 0, dp(2))
+                            })
+                        } else {
+                            val scroll = HorizontalScrollView(context).apply {
+                                isHorizontalScrollBarEnabled = false
+                                layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                                    topMargin = dp(4); bottomMargin = dp(4)
+                                }
+                            }
+                            val row = LinearLayout(context).apply { orientation = HORIZONTAL }
+                            libAssets.forEach { asset ->
+                                val isChosen = asset.name in extraImgs
+                                row.addView(makeBtn(
+                                    (if (isChosen) "✓ " else "+ ") + asset.displayName.removeSuffix(".png"),
+                                    if (isChosen) "#0891B2" else "#1E293B",
+                                    marginEndDp = 5
+                                ) {
+                                    if (isChosen) extraImgs.remove(asset.name)
+                                    else if (extraImgs.size < 9) extraImgs.add(asset.name)
+                                    refreshMultiSection()
+                                })
+                            }
+                            scroll.addView(row)
+                            multiContainer.addView(scroll)
+                        }
+                    }
+
+                    if (allTargets.size <= 1) {
+                        multiContainer.addView(TextView(context).apply {
+                            text = "Opsional: tambah gambar cadangan agar 1 aksi otomatis lanjut scan gambar lain jika gagal / terkena ban, atau pilih acak berdasarkan probabilitas."
+                            setTextColor(Color.parseColor("#CBD5E1"))
+                            textSize = 10f
+                            setPadding(0, dp(3), 0, 0)
+                        })
+                    } else {
+                        val modeRow = LinearLayout(context).apply {
+                            orientation = HORIZONTAL
+                            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                                topMargin = dp(5); bottomMargin = dp(3)
+                            }
+                        }
+                        MultiImageScanMode.entries.forEachIndexed { idx, m ->
+                            modeRow.addView(makeBtn(
+                                m.shortLabel,
+                                if (m == multiMode) "#0891B2" else "#1E293B",
+                                marginEndDp = 0
+                            ) {
+                                multiMode = m
+                                refreshMultiSection()
+                            }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+                                marginEnd = if (idx < MultiImageScanMode.entries.lastIndex) dp(4) else 0
+                            })
+                        }
+                        multiContainer.addView(modeRow)
+                        multiContainer.addView(TextView(context).apply {
+                            text = multiMode.description
+                            setTextColor(Color.parseColor("#CBD5E1"))
+                            textSize = 9.5f
+                            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(4) }
+                        })
+
+                        val totalWeight = allTargets.sumOf { (probWeights[it] ?: 100).coerceIn(1, 100) }.coerceAtLeast(1)
+                        allTargets.forEachIndexed { idx, imgName ->
+                            val isPrimary = idx == 0
+                            val w = (probWeights[imgName] ?: 100).coerceIn(1, 100)
+                            val pct = ((w * 100.0) / totalWeight).roundToInt()
+                            val shortName = imgName.substringAfterLast('/').removeSuffix(".png")
+                            val itemRow = LinearLayout(context).apply {
+                                orientation = HORIZONTAL
+                                gravity = Gravity.CENTER_VERTICAL
+                                layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(3) }
+                            }
+                            val labelSuffix = if (multiMode == MultiImageScanMode.RANDOM_PROBABILITY) " (~$pct%)" else if (isPrimary) " (Utama)" else ""
+                            itemRow.addView(TextView(context).apply {
+                                text = "#${idx + 1} $shortName$labelSuffix"
+                                setTextColor(Color.WHITE)
+                                textSize = 10.5f
+                                maxLines = 1
+                                ellipsize = TextUtils.TruncateAt.END
+                                layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+                            })
+                            if (multiMode == MultiImageScanMode.RANDOM_PROBABILITY) {
+                                itemRow.addView(makeSmallIconBtn("-10", "#334155", marginEndDp = 3) {
+                                    probWeights[imgName] = (w - 10).coerceIn(1, 100)
+                                    refreshMultiSection()
+                                })
+                                itemRow.addView(makeSmallIconBtn("+10", "#334155", marginEndDp = if (isPrimary) 0 else 4) {
+                                    probWeights[imgName] = (w + 10).coerceIn(1, 100)
+                                    refreshMultiSection()
+                                })
+                            }
+                            if (!isPrimary) {
+                                itemRow.addView(makeSmallIconBtn("✕", "#7F1D1D", marginEndDp = 0) {
+                                    extraImgs.remove(imgName)
+                                    probWeights.remove(imgName)
+                                    refreshMultiSection()
+                                })
+                            }
+                            multiContainer.addView(itemRow)
+                        }
+
+                        if (multiMode == MultiImageScanMode.RANDOM_PROBABILITY) {
+                            multiContainer.addView(CheckBox(context).apply {
+                                text = "Fallback ke gambar lain jika gagal / kena ban"
+                                isChecked = randomFallback
+                                setTextColor(Color.parseColor("#E2E8F0"))
+                                textSize = 10.5f
+                                setOnCheckedChangeListener { _, checked -> randomFallback = checked }
+                            })
+                        }
+                    }
+                }
+                refreshMultiSection()
+                bodyContainer.addView(multiContainer)
 
                 // Threshold stepper
                 val thrRow = LinearLayout(context).apply {
@@ -2726,10 +2898,17 @@ class OverlayMacroSettingsView(
                             rB.text.toString().toIntOrNull() ?: reg.bottom
                         )
                     } else null
+                    val cleanExtras = extraImgs.map { it.trim() }.filter { it.isNotBlank() && it != selectedImg }.distinct().take(9)
+                    val activeSet = (listOf(selectedImg) + cleanExtras).toSet()
+                    val cleanProbs = probWeights.filterKeys { it in activeSet }.mapValues { it.value.coerceIn(1, 100) }
                     saveEdited { cur ->
                         val imgCur = (cur as? ImageAction) ?: action
                         imgCur.copy(
                             imageName = selectedImg,
+                            extraImageNames = cleanExtras,
+                            multiImageMode = multiMode,
+                            imageProbabilities = cleanProbs,
+                            randomFallbackToOthers = randomFallback,
                             threshold = threshold,
                             timeoutMs = (timeoutF.text.toString().toLongOrNull() ?: imgCur.timeoutMs).coerceAtLeast(0L),
                             delayAfterMs = (delayF.text.toString().toLongOrNull() ?: imgCur.delayAfterMs).coerceAtLeast(0L),
@@ -4721,7 +4900,10 @@ class OverlayMacroSettingsView(
             onSelect = { chosen ->
                 onUpdateAction(action.id) { cur ->
                     when (cur) {
-                        is ImageAction -> cur.copy(imageName = chosen)
+                        is ImageAction -> cur.copy(
+                            imageName = chosen,
+                            extraImageNames = cur.extraImageNames.filter { it != chosen }
+                        )
                         is TrackObjectAction -> cur.copy(
                             imageName = chosen,
                             extraImageNames = cur.extraImageNames.filter { it != chosen }

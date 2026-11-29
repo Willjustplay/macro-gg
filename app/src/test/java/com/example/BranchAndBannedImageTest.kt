@@ -16,6 +16,7 @@ import com.example.data.LongPressAction
 import com.example.data.Macro
 import com.example.data.MacroBranch
 import com.example.data.MacroBundleCodec
+import com.example.data.MultiImageScanMode
 import com.example.data.NotFoundMode
 import com.example.data.RecordedGesture
 import com.example.data.Region
@@ -32,9 +33,11 @@ import com.example.vision.PreparedTemplate
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
+import kotlin.random.Random
 
 class BranchAndBannedImageTest {
 
@@ -1017,5 +1020,288 @@ class BranchAndBannedImageTest {
         val (cx, cy, _) = rt.clicks.single()
         assertTrue("Expected TrackObject safe click X near 182, got $cx", kotlin.math.abs(cx - 182) <= 3)
         assertTrue("Expected TrackObject safe click Y near 102, got $cy", kotlin.math.abs(cy - 102) <= 3)
+    }
+
+    @Test
+    fun imageAction_multiImageSequentialFallbackOnMissingFirst() = runTest {
+        val screen = blankScreen(240, 160)
+        val img1Patch = makePatternFrame(24, 24, seed = 1)
+        val img2Patch = makePatternFrame(24, 24, seed = 3)
+        // Only img2 is present on screen at (160, 80) -> center (172, 92); img1 is absent!
+        stamp(screen, img2Patch, 160, 80)
+
+        val rt = FakeRuntime(
+            frameProvider = { screen },
+            templates = mapOf(
+                "img1.png" to PreparedTemplate("img1.png", img1Patch),
+                "img2.png" to PreparedTemplate("img2.png", img2Patch)
+            ),
+            screenWidth = 240,
+            screenHeight = 160
+        )
+        val macro = Macro(
+            loopCount = 1,
+            sourceWidth = 240,
+            sourceHeight = 160,
+            actions = listOf(
+                ImageAction(
+                    imageName = "img1.png",
+                    extraImageNames = listOf("img2.png"),
+                    multiImageMode = MultiImageScanMode.SEQUENTIAL_FALLBACK,
+                    threshold = 0.80f,
+                    timeoutMs = 0,
+                    delayAfterMs = 0,
+                    clickOnFound = true
+                )
+            )
+        )
+
+        MacroRunner(rt).run(macro)
+
+        assertEquals(1, rt.clicks.size)
+        val (cx, cy, _) = rt.clicks.single()
+        assertTrue("Expected fallback click on img2 X near 172, got $cx", kotlin.math.abs(cx - 172) <= 3)
+        assertTrue("Expected fallback click on img2 Y near 92, got $cy", kotlin.math.abs(cy - 92) <= 3)
+        assertTrue(rt.logs.any { it.contains("Multi-Gambar Fallback") && it.contains("img2.png") })
+    }
+
+    @Test
+    fun imageAction_multiImageSequentialFallbackWhenFirstHitByBan() = runTest {
+        val screen = blankScreen(240, 160)
+        val img1Patch = makePatternFrame(24, 24, seed = 1)
+        val bannedPatch = makePatternFrame(24, 24, seed = 2)
+        val img2Patch = makePatternFrame(24, 24, seed = 3)
+
+        // img1 at (30, 40) IS on screen, but right next to banned icon at (58, 40) -> HIT BY BAN!
+        stamp(screen, img1Patch, 30, 40)
+        stamp(screen, bannedPatch, 58, 40)
+        // img2 at (165, 95) -> center (177, 107), far from banned icon -> SAFE FALLBACK!
+        stamp(screen, img2Patch, 165, 95)
+
+        val rt = FakeRuntime(
+            frameProvider = { screen },
+            templates = mapOf(
+                "img1.png" to PreparedTemplate("img1.png", img1Patch),
+                "img2.png" to PreparedTemplate("img2.png", img2Patch),
+                "banned.png" to PreparedTemplate("banned.png", bannedPatch)
+            ),
+            screenWidth = 240,
+            screenHeight = 160
+        )
+        val macro = Macro(
+            loopCount = 1,
+            sourceWidth = 240,
+            sourceHeight = 160,
+            bannedGuardEnabled = true,
+            bannedImages = listOf("banned.png"),
+            bannedThreshold = 0.80f,
+            bannedMode = BannedImageMode.AVOID_MATCH_AREA,
+            bannedAvoidRadiusPx = 45,
+            actions = listOf(
+                ImageAction(
+                    imageName = "img1.png",
+                    extraImageNames = listOf("img2.png"),
+                    multiImageMode = MultiImageScanMode.SEQUENTIAL_FALLBACK,
+                    threshold = 0.80f,
+                    timeoutMs = 0,
+                    delayAfterMs = 0,
+                    clickOnFound = true
+                )
+            )
+        )
+
+        MacroRunner(rt).run(macro)
+
+        assertEquals("Should skip banned img1 and click safe img2", 1, rt.clicks.size)
+        val (cx, cy, _) = rt.clicks.single()
+        assertTrue("Expected click on img2 X near 177, got $cx", kotlin.math.abs(cx - 177) <= 3)
+        assertTrue("Expected click on img2 Y near 107, got $cy", kotlin.math.abs(cy - 107) <= 3)
+        assertTrue(rt.logs.any { it.contains("Multi-Gambar Fallback") && it.contains("ban") })
+    }
+
+    @Test
+    fun imageAction_multiImageRandomProbabilityRespectsWeights() = runTest {
+        val screen = blankScreen(240, 160)
+        val img1Patch = makePatternFrame(24, 24, seed = 1)
+        val img2Patch = makePatternFrame(24, 24, seed = 3)
+        // Both img1 at (30, 40) -> (42, 52) and img2 at (170, 90) -> (182, 102) are visible!
+        stamp(screen, img1Patch, 30, 40)
+        stamp(screen, img2Patch, 170, 90)
+
+        val rt = FakeRuntime(
+            frameProvider = { screen },
+            templates = mapOf(
+                "img1.png" to PreparedTemplate("img1.png", img1Patch),
+                "img2.png" to PreparedTemplate("img2.png", img2Patch)
+            ),
+            screenWidth = 240,
+            screenHeight = 160
+        )
+        val macro = Macro(
+            loopCount = 120,
+            sourceWidth = 240,
+            sourceHeight = 160,
+            actions = listOf(
+                ImageAction(
+                    imageName = "img1.png",
+                    extraImageNames = listOf("img2.png"),
+                    multiImageMode = MultiImageScanMode.RANDOM_PROBABILITY,
+                    imageProbabilities = mapOf("img1.png" to 80, "img2.png" to 20),
+                    randomFallbackToOthers = true,
+                    threshold = 0.80f,
+                    timeoutMs = 0,
+                    delayAfterMs = 0,
+                    clickOnFound = true
+                )
+            )
+        )
+
+        MacroRunner(rt, random = Random(42)).run(macro)
+
+        assertEquals(120, rt.clicks.size)
+        val hitsImg1 = rt.clicks.count { (x, _, _) -> kotlin.math.abs(x - 42) <= 4 }
+        val hitsImg2 = rt.clicks.count { (x, _, _) -> kotlin.math.abs(x - 182) <= 4 }
+        assertEquals(120, hitsImg1 + hitsImg2)
+        assertTrue("Expected both img1 ($hitsImg1) and img2 ($hitsImg2) to be selected", hitsImg1 > 0 && hitsImg2 > 0)
+        assertTrue("Expected 80%-weighted img1 ($hitsImg1) to strongly outnumber 20%-weighted img2 ($hitsImg2)", hitsImg1 > hitsImg2 * 2)
+    }
+
+    @Test
+    fun imageAction_multiImageRandomProbabilityFallbacksWhenRolledTargetIsBanned() = runTest {
+        val screen = blankScreen(240, 160)
+        val img1Patch = makePatternFrame(24, 24, seed = 1)
+        val bannedPatch = makePatternFrame(24, 24, seed = 2)
+        val img2Patch = makePatternFrame(24, 24, seed = 3)
+
+        // img1 is next to banned icon; img2 is safe!
+        stamp(screen, img1Patch, 30, 40)
+        stamp(screen, bannedPatch, 58, 40)
+        stamp(screen, img2Patch, 170, 90)
+
+        val rt = FakeRuntime(
+            frameProvider = { screen },
+            templates = mapOf(
+                "img1.png" to PreparedTemplate("img1.png", img1Patch),
+                "img2.png" to PreparedTemplate("img2.png", img2Patch),
+                "banned.png" to PreparedTemplate("banned.png", bannedPatch)
+            ),
+            screenWidth = 240,
+            screenHeight = 160
+        )
+        val macro = Macro(
+            loopCount = 5,
+            sourceWidth = 240,
+            sourceHeight = 160,
+            bannedGuardEnabled = true,
+            bannedImages = listOf("banned.png"),
+            bannedThreshold = 0.80f,
+            bannedMode = BannedImageMode.AVOID_MATCH_AREA,
+            bannedAvoidRadiusPx = 45,
+            actions = listOf(
+                ImageAction(
+                    imageName = "img1.png",
+                    extraImageNames = listOf("img2.png"),
+                    multiImageMode = MultiImageScanMode.RANDOM_PROBABILITY,
+                    imageProbabilities = mapOf("img1.png" to 99, "img2.png" to 1),
+                    randomFallbackToOthers = true,
+                    threshold = 0.80f,
+                    timeoutMs = 0,
+                    delayAfterMs = 0,
+                    clickOnFound = true
+                )
+            )
+        )
+
+        MacroRunner(rt, random = Random(7)).run(macro)
+
+        assertEquals("Every run should fall back to safe img2 when rolled img1 is banned", 5, rt.clicks.size)
+        rt.clicks.forEach { (x, y, _) ->
+            assertTrue("Expected safe fallback X near 182, got $x", kotlin.math.abs(x - 182) <= 3)
+            assertTrue("Expected safe fallback Y near 102, got $y", kotlin.math.abs(y - 102) <= 3)
+        }
+    }
+
+    @Test
+    fun imageAction_multiImageRandomProbabilityStrictSingleRollSkipsOthersWhenDisabled() = runTest {
+        val screen = blankScreen(240, 160)
+        val img1Patch = makePatternFrame(24, 24, seed = 1)
+        val img2Patch = makePatternFrame(24, 24, seed = 3)
+        // Only img2 is on screen; img1 is absent!
+        stamp(screen, img2Patch, 170, 90)
+
+        val rt = FakeRuntime(
+            frameProvider = { screen },
+            templates = mapOf(
+                "img1.png" to PreparedTemplate("img1.png", img1Patch),
+                "img2.png" to PreparedTemplate("img2.png", img2Patch)
+            ),
+            screenWidth = 240,
+            screenHeight = 160
+        )
+        val macro = Macro(
+            loopCount = 1,
+            sourceWidth = 240,
+            sourceHeight = 160,
+            actions = listOf(
+                ImageAction(
+                    imageName = "img1.png",
+                    extraImageNames = listOf("img2.png"),
+                    multiImageMode = MultiImageScanMode.RANDOM_PROBABILITY,
+                    imageProbabilities = mapOf("img1.png" to 100, "img2.png" to 1),
+                    randomFallbackToOthers = false,
+                    threshold = 0.80f,
+                    timeoutMs = 0,
+                    delayAfterMs = 0,
+                    clickOnFound = true,
+                    elseActions = listOf(ClickAction(x = 15, y = 15, delayAfterMs = 0))
+                )
+            )
+        )
+
+        // Seed 1 picks img1 (weight 100 vs 1) -> since randomFallbackToOthers = false and img1 is absent, elseAction runs!
+        MacroRunner(rt, random = Random(1)).run(macro)
+
+        assertEquals(listOf(15 to 15), rt.clicks.map { it.first to it.second })
+    }
+
+    @Test
+    fun imageAction_multiImageWjmBundlePreservesFieldsAndAllTargetImages() {
+        val macro = Macro(
+            id = "m_multi_img",
+            name = "Multi Image Bundle",
+            actions = listOf(
+                ImageAction(
+                    imageName = "a.png",
+                    extraImageNames = listOf("b.png", "c.png"),
+                    multiImageMode = MultiImageScanMode.RANDOM_PROBABILITY,
+                    imageProbabilities = mapOf("a.png" to 60, "b.png" to 30, "c.png" to 10),
+                    randomFallbackToOthers = false
+                )
+            )
+        )
+        assertEquals(setOf("a.png", "b.png", "c.png"), macro.imageNames())
+
+        val fakePngs = mapOf(
+            "a.png" to byteArrayOf(1, 2),
+            "b.png" to byteArrayOf(3, 4),
+            "c.png" to byteArrayOf(5, 6)
+        )
+        val out = ByteArrayOutputStream()
+        val exportRes = MacroBundleCodec.writeEncryptedMacroWjm(
+            root = macro,
+            lookupMacro = { null },
+            loadImage = { n -> fakePngs[n]?.let { n to it } },
+            output = out
+        )
+        assertEquals(3, exportRes.imagesExported)
+
+        val decoded = MacroBundleCodec.readEncryptedWjm(out.toByteArray().inputStream())
+        val restored = decoded.macros.single().actions.single() as ImageAction
+        assertEquals(listOf("b.png", "c.png"), restored.extraImageNames)
+        assertEquals(MultiImageScanMode.RANDOM_PROBABILITY, restored.multiImageMode)
+        assertEquals(mapOf("a.png" to 60, "b.png" to 30, "c.png" to 10), restored.imageProbabilities)
+        assertFalse(restored.randomFallbackToOthers)
+        assertArrayEquals(fakePngs["b.png"], decoded.images["b.png"])
+        assertArrayEquals(fakePngs["c.png"], decoded.images["c.png"])
     }
 }

@@ -316,7 +316,7 @@ object ResolutionScaler {
         when (a) {
             is ClickAction, is LongPressAction, is SwipeAction, is ZoomAction, is ColorAction -> true
             is RecordAction -> a.gestures.isNotEmpty()
-            is ImageAction -> a.region != null || a.imageName.isNotBlank()
+            is ImageAction -> a.region != null || a.allTargetImageNames().isNotEmpty()
             is TrackObjectAction -> a.region != null || a.allTemplateNames().isNotEmpty() ||
                 a.interactionMode == TrackInteractionMode.DRAG_TO_POINT ||
                 a.interactionMode == TrackInteractionMode.DRAG_FROM_POINT_TO_OBJECT

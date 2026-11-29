@@ -608,7 +608,21 @@ object AutomationCoordinator {
         updateActiveMacro(persist = true) { macro ->
             macro.updateAnyAction(actionId) { a ->
                 when (a) {
-                    is ImageAction -> a.copy(imageName = imageName)
+                    is ImageAction -> {
+                        if (appendExtraFrame && a.imageName.isNotBlank()) {
+                            val updatedExtras = (a.extraImageNames + imageName)
+                                .map { it.trim() }
+                                .filter { it.isNotBlank() && it != a.imageName }
+                                .distinct()
+                                .take(9)
+                            a.copy(extraImageNames = updatedExtras)
+                        } else {
+                            a.copy(
+                                imageName = imageName,
+                                extraImageNames = a.extraImageNames.filter { it != imageName }
+                            )
+                        }
+                    }
                     is TrackObjectAction -> {
                         if (appendExtraFrame && a.imageName.isNotBlank()) {
                             val updatedExtras = (a.extraImageNames + imageName)
@@ -629,7 +643,7 @@ object AutomationCoordinator {
             }
         }
         ExecutionLogBus.image(
-            if (appendExtraFrame) "Frame pose tambahan '$imageName' ditambahkan ke aksi Kejar Objek."
+            if (appendExtraFrame) "Gambar tambahan '$imageName' ditambahkan ke aksi multi-scan."
             else "Gambar '$imageName' dipasang ke aksi deteksi."
         )
     }
