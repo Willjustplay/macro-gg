@@ -56,6 +56,8 @@ class BranchAndBannedImageTest {
     ) : MacroRuntime {
         val clicks = mutableListOf<Triple<Int, Int, Long>>()
         val logs = mutableListOf<String>()
+        val templateLoadCounts = mutableMapOf<String, Int>()
+        var frameCaptureCount = 0
         var stopped = false
         var fakeClockMs = 1_000L
 
@@ -68,10 +70,16 @@ class BranchAndBannedImageTest {
         }
         override suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): Boolean = true
         override suspend fun playRecordedGesture(gesture: RecordedGesture, speed: Float): Boolean = true
-        override fun captureFrame(): Frame? = frameProvider()
+        override fun captureFrame(): Frame? {
+            frameCaptureCount++
+            return frameProvider()
+        }
         override fun samplePixelArgb(x: Int, y: Int): Int? = pixelProvider(x, y)
         override suspend fun recognizeText(region: Region?): List<OcrBlock> = textProvider()
-        override fun loadTemplate(name: String): PreparedTemplate? = templates[name]
+        override fun loadTemplate(name: String): PreparedTemplate? {
+            templateLoadCounts[name] = (templateLoadCounts[name] ?: 0) + 1
+            return templates[name]
+        }
         override fun log(level: LogLevel, message: String) { logs += message }
         override fun nowMs(): Long = fakeClockMs
     }
@@ -1303,5 +1311,164 @@ class BranchAndBannedImageTest {
         assertFalse(restored.randomFallbackToOthers)
         assertArrayEquals(fakePngs["b.png"], decoded.images["b.png"])
         assertArrayEquals(fakePngs["c.png"], decoded.images["c.png"])
+    }
+
+    @Test
+    fun bannedGuard_imageActionTargetFirstSkipsBannedScanWhenTargetAbsent() = runTest {
+        val screen = blankScreen(240, 160)
+        val targetPatch = makePatternFrame(24, 24, seed = 1)
+        val bannedPatch = makePatternFrame(24, 24, seed = 2)
+        // Target is NOT on screen; 3 banned templates are configured globally.
+        val rt = FakeRuntime(
+            frameProvider = { screen },
+            templates = mapOf(
+                "target.png" to PreparedTemplate("target.png", targetPatch),
+                "ban1.png" to PreparedTemplate("ban1.png", bannedPatch),
+                "ban2.png" to PreparedTemplate("ban2.png", bannedPatch),
+                "ban3.png" to PreparedTemplate("ban3.png", bannedPatch)
+            ),
+            screenWidth = 240,
+            screenHeight = 160
+        )
+        val macro = Macro(
+            loopCount = 1,
+            sourceWidth = 240,
+            sourceHeight = 160,
+            bannedGuardEnabled = true,
+            bannedImages = listOf("ban1.png", "ban2.png", "ban3.png"),
+            bannedMode = BannedImageMode.AVOID_MATCH_AREA,
+            actions = listOf(
+                ImageAction(
+                    imageName = "target.png",
+                    threshold = 0.80f,
+                    timeoutMs = 360L,
+                    delayAfterMs = 0,
+                    clickOnFound = true
+                )
+            )
+        )
+
+        MacroRunner(rt).run(macro)
+
+        assertTrue("Multiple polling ticks should have run", rt.frameCaptureCount >= 3)
+        assertEquals("Target-first scan must NOT scan ban1.png when target is absent", 0, rt.templateLoadCounts["ban1.png"] ?: 0)
+        assertEquals("Target-first scan must NOT scan ban2.png when target is absent", 0, rt.templateLoadCounts["ban2.png"] ?: 0)
+        assertEquals("Target-first scan must NOT scan ban3.png when target is absent", 0, rt.templateLoadCounts["ban3.png"] ?: 0)
+    }
+
+    @Test
+    fun bannedGuard_imageActionVerifiedSafeFirstTapAvoidsDuplicateCaptureAndRescan() = runTest {
+        val screen = blankScreen(240, 160)
+        val targetPatch = makePatternFrame(24, 24, seed = 1)
+        val bannedPatch = makePatternFrame(24, 24, seed = 2)
+        // Target is present and completely safe; banned icon is far away.
+        stamp(screen, targetPatch, 30, 40)   // center (42, 52)
+        stamp(screen, bannedPatch, 190, 110)
+
+        val rt = FakeRuntime(
+            frameProvider = { screen },
+            templates = mapOf(
+                "target.png" to PreparedTemplate("target.png", targetPatch),
+                "banned.png" to PreparedTemplate("banned.png", bannedPatch)
+            ),
+            screenWidth = 240,
+            screenHeight = 160
+        )
+        val macro = Macro(
+            loopCount = 1,
+            sourceWidth = 240,
+            sourceHeight = 160,
+            bannedGuardEnabled = true,
+            bannedImages = listOf("banned.png"),
+            bannedThreshold = 0.80f,
+            bannedMode = BannedImageMode.AVOID_MATCH_AREA,
+            bannedAvoidRadiusPx = 30,
+            actions = listOf(
+                ImageAction(
+                    imageName = "target.png",
+                    threshold = 0.80f,
+                    timeoutMs = 0,
+                    delayAfterMs = 0,
+                    clickOnFound = true,
+                    clickCount = 1
+                )
+            )
+        )
+
+        MacroRunner(rt).run(macro)
+
+        assertEquals(1, rt.clicks.size)
+        val (cx, cy, _) = rt.clicks.single()
+        assertTrue("Expected click X near 42, got $cx", kotlin.math.abs(cx - 42) <= 2)
+        assertTrue("Expected click Y near 52, got $cy", kotlin.math.abs(cy - 52) <= 2)
+        assertEquals("Should capture only 1 frame (no redundant second capture in guardedClick)", 1, rt.frameCaptureCount)
+        assertEquals("Should probe banned.png exactly once via local ROI", 1, rt.templateLoadCounts["banned.png"] ?: 0)
+    }
+
+    @Test
+    fun bannedGuard_largeTexturedScreenLocalRoiIsFastAndAccurate() = runTest {
+        val w = 1080
+        val h = 1920
+        val rng = Random(1234)
+        // Realistic textured background (not flat solid color) so NCC matching exercises coarse search
+        val bgPixels = IntArray(w * h) { idx ->
+            val x = idx % w
+            val y = idx / w
+            val r = (35 + ((x * 7 + y * 3) % 45) + rng.nextInt(12)).coerceIn(0, 255)
+            val g = (40 + ((x * 5 + y * 11) % 45) + rng.nextInt(12)).coerceIn(0, 255)
+            val b = (55 + ((x * 13 + y * 5) % 45) + rng.nextInt(12)).coerceIn(0, 255)
+            (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        }
+        val screen = Frame(w, h, bgPixels)
+        val buttonPatch = makePatternFrame(48, 48, seed = 1)
+        val bannedPatch1 = makePatternFrame(48, 48, seed = 2)
+        val bannedPatch2 = makePatternFrame(48, 48, seed = 3)
+
+        // Button A at (200, 400) -> center (224, 424), right next to bannedPatch1 at (260, 400) -> center (284, 424)
+        stamp(screen, buttonPatch, 200, 400)
+        stamp(screen, bannedPatch1, 260, 400)
+        // Safe identical Button B at (760, 1400) -> center (784, 1424)
+        stamp(screen, buttonPatch, 760, 1400)
+
+        val rt = FakeRuntime(
+            frameProvider = { screen },
+            templates = mapOf(
+                "ban1.png" to PreparedTemplate("ban1.png", bannedPatch1),
+                "ban2.png" to PreparedTemplate("ban2.png", bannedPatch2)
+            ),
+            screenWidth = w,
+            screenHeight = h
+        )
+        val actions = buildList {
+            // 10 safe clicks across a 1080x1920 textured screen
+            for (i in 0 until 10) {
+                add(ClickAction(x = 120 + i * 80, y = 150 + i * 60, delayAfterMs = 0))
+            }
+            // Click directly on bannedPatch1 -> must be BLOCKED!
+            add(ClickAction(x = 284, y = 424, delayAfterMs = 0))
+            // Click on Button A near bannedPatch1 -> must REDIRECT to safe Button B at (784, 1424)!
+            add(ClickAction(x = 224, y = 424, delayAfterMs = 0))
+        }
+        val macro = Macro(
+            loopCount = 1,
+            sourceWidth = w,
+            sourceHeight = h,
+            bannedGuardEnabled = true,
+            bannedImages = listOf("ban1.png", "ban2.png"),
+            bannedThreshold = 0.80f,
+            bannedMode = BannedImageMode.AVOID_MATCH_AREA,
+            bannedAvoidRadiusPx = 65,
+            actions = actions
+        )
+
+        val t0 = System.nanoTime()
+        MacroRunner(rt).run(macro)
+        val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+
+        assertEquals("Expected 10 safe clicks + 1 redirected click (direct banned click blocked)", 11, rt.clicks.size)
+        val redirected = rt.clicks.last()
+        assertTrue("Expected redirected X near 784, got ${redirected.first}", kotlin.math.abs(redirected.first - 784) <= 6)
+        assertTrue("Expected redirected Y near 1424, got ${redirected.second}", kotlin.math.abs(redirected.second - 1424) <= 6)
+        assertTrue("Expected 12 guarded clicks on 1080x1920 textured frame to finish swiftly (<2500ms), took ${elapsedMs}ms", elapsedMs < 2500L)
     }
 }

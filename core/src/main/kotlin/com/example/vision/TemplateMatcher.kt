@@ -720,20 +720,41 @@ object TemplateMatcher {
         val coarseTpl = template.level(factor)
         if (coarseImg.width < coarseTpl.img.width || coarseImg.height < coarseTpl.img.height) return emptyList()
 
-        val coarseMin = (threshold - 0.45).coerceIn(0.15, 0.48)
-        val wanted = max(MAX_CANDIDATES, maxResults * 3)
+        val coarseMin = (threshold - 0.38).coerceIn(0.18, 0.50)
+        val wanted = min(max(MAX_CANDIDATES, maxResults * 2), 64)
         val candidates = coarseSearch(coarseImg, coarseTpl, coarseMin, wanted)
         if (candidates.isEmpty()) return emptyList()
 
+        val minNmsX = max(4, template.width / 2)
+        val minNmsY = max(4, template.height / 2)
         val results = ArrayList<MatchResult>()
-        for (c in candidates) {
+        val topCoarse = candidates.first().third
+        val softCoarseFloor = (threshold - 0.30).coerceAtLeast(0.18)
+        var consecutiveMisses = 0
+        var distinctAccepted = 0
+
+        for ((idx, c) in candidates.withIndex()) {
+            // Stop refining noisy low-scoring tail peaks once top peaks have been checked and keep missing
+            if (idx >= 8 && consecutiveMisses >= 8 && c.third < softCoarseFloor) break
+            if (idx >= 12 && consecutiveMisses >= 10 && c.third < topCoarse - 0.25) break
+
             val (fx, fy, score) = if (factor <= 1) {
-                refineFull(coarseImg, template, c.first, c.second, radius = FULL_REFINE_RADIUS)
+                Triple(c.first, c.second, c.third.coerceIn(0.0, 1.0))
             } else {
                 refineCandidateFromFrame(frame, left, top, rw, rh, template, factor, c.first, c.second)
             }
             if (score >= threshold) {
-                results += MatchResult(fx + left, fy + top, template.width, template.height, score)
+                val mx = fx + left
+                val my = fy + top
+                val isDuplicate = results.any { p -> abs(p.x - mx) < minNmsX && abs(p.y - my) < minNmsY }
+                results += MatchResult(mx, my, template.width, template.height, score)
+                consecutiveMisses = 0
+                if (!isDuplicate) {
+                    distinctAccepted++
+                    if (distinctAccepted >= maxResults) break
+                }
+            } else {
+                consecutiveMisses++
             }
         }
 
@@ -741,7 +762,7 @@ object TemplateMatcher {
         val picked = ArrayList<MatchResult>()
         for (r in results) {
             val overlaps = picked.any { p ->
-                abs(p.x - r.x) < max(4, template.width / 2) && abs(p.y - r.y) < max(4, template.height / 2)
+                abs(p.x - r.x) < minNmsX && abs(p.y - r.y) < minNmsY
             }
             if (!overlaps) picked += r
             if (picked.size >= maxResults) break
