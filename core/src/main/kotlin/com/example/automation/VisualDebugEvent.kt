@@ -53,7 +53,9 @@ sealed class VisualDebugEvent {
         val left: Int,
         val top: Int,
         val right: Int,
-        val bottom: Int
+        val bottom: Int,
+        val redirectedX: Int? = null,
+        val redirectedY: Int? = null
     ) : VisualDebugEvent()
 
     data class ColorCheck(

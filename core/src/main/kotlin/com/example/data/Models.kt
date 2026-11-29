@@ -28,14 +28,14 @@ enum class NotFoundMode(val label: String) {
 @Serializable
 enum class BannedImageMode(val label: String, val shortLabel: String, val description: String) {
     AVOID_MATCH_AREA(
-        "Hindari Area Gambar Terlarang",
-        "Hindari Area",
-        "Jangan klik target yang dekat/tumpang tindih dengan gambar terlarang — otomatis cari target lain yang aman."
+        "Hindari Area & Cari Target Aman",
+        "Hindari & Cari Aman",
+        "Jangan klik target dekat gambar terlarang — otomatis mencari & mengalihkan klik ke gambar/objek serupa lain yang tidak dekat objek terlarang (hanya batal jika tidak ada target aman)."
     ),
     BLOCK_IF_PRESENT(
         "Batalkan Jika Muncul di Layar",
         "Blokir Layar",
-        "Jika gambar terlarang terdeteksi di mana saja pada area pencarian, batalkan klik dan langsung ke cabang Tidak Ditemukan."
+        "Jika gambar terlarang terdeteksi di mana saja pada area pencarian, langsung batalkan klik tanpa mencari target lain."
     )
 }
 

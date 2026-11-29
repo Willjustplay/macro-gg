@@ -251,7 +251,19 @@ class VisualDebugOverlayView(context: Context) : View(context) {
         canvas.drawRect(ev.left.toFloat(), ev.top.toFloat(), ev.right.toFloat(), ev.bottom.toFloat(), solidStrokePaint)
         canvas.drawLine(ev.left.toFloat(), ev.top.toFloat(), ev.right.toFloat(), ev.bottom.toFloat(), solidStrokePaint)
         canvas.drawLine(ev.right.toFloat(), ev.top.toFloat(), ev.left.toFloat(), ev.bottom.toFloat(), solidStrokePaint)
-        drawLabelPill(canvas, ev.left.toFloat(), ev.top.toFloat() - dp(4f), "⛔ DIBLOKIR: ${ev.imageName}", color, alpha)
+        val rx = ev.redirectedX
+        val ry = ev.redirectedY
+        if (rx != null && ry != null) {
+            val safeColor = Color.parseColor("#10B981")
+            dashedStrokePaint.color = withAlpha(safeColor, alpha)
+            canvas.drawLine(ev.x.toFloat(), ev.y.toFloat(), rx.toFloat(), ry.toFloat(), dashedStrokePaint)
+            solidStrokePaint.color = withAlpha(safeColor, alpha)
+            solidStrokePaint.strokeWidth = dp(2.4f)
+            canvas.drawCircle(rx.toFloat(), ry.toFloat(), dp(10f), solidStrokePaint)
+            drawLabelPill(canvas, ev.left.toFloat(), ev.top.toFloat() - dp(4f), "↪ HINDARI: ${ev.imageName}", color, alpha)
+        } else {
+            drawLabelPill(canvas, ev.left.toFloat(), ev.top.toFloat() - dp(4f), "⛔ DIBLOKIR: ${ev.imageName}", color, alpha)
+        }
     }
 
     private fun drawColorCheck(canvas: Canvas, ev: VisualDebugEvent.ColorCheck, alpha: Int) {

@@ -1202,7 +1202,7 @@ class OverlayMacroSettingsView(
 
     private fun buildBannedGuardTab() {
         val infoBox = TextView(context).apply {
-            text = "⛔ Guard Banned Gambar (Selalu Aktif seperti Watchdog). Semua aksi klik (Klik, Tahan, Gambar, Teks, Warna, Rekaman) otomatis DIBLOKIR jika mengenai gambar terlarang di bawah."
+            text = "⛔ Guard Banned Gambar (Selalu Aktif seperti Watchdog). Jika target klik dekat gambar terlarang, mode Hindari & Cari Aman otomatis mencari & mengalihkan klik ke gambar/objek serupa lain yang aman sebelum memblokir."
             setTextColor(Color.parseColor("#FCA5A5"))
             textSize = 10.5f
             setPadding(dp(8), dp(6), dp(8), dp(6))

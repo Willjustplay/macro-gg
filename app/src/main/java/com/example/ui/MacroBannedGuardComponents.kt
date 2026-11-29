@@ -132,7 +132,7 @@ internal fun MacroBannedGuardCard(
                                 color = GUARD_RED
                             )
                             Text(
-                                "Bekerja otomatis seperti Watchdog di setiap aksi klik (Klik, Tahan, Gambar, Teks, Warna, Rekaman). Gambar yang dipilih di bawah otomatis terblokir untuk diklik.",
+                                "Bekerja otomatis seperti Watchdog di setiap aksi (Gambar, Klik, Tahan, Cek Arah, Kejar Objek, Teks, Warna, Rekaman). Jika target dekat gambar terlarang, otomatis mencari target serupa lain yang aman sebelum memblokir.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

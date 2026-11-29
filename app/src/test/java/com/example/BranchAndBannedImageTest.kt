@@ -19,7 +19,10 @@ import com.example.data.MacroBundleCodec
 import com.example.data.NotFoundMode
 import com.example.data.RecordedGesture
 import com.example.data.Region
+import com.example.data.TextAction
 import com.example.data.TextCompareMode
+import com.example.data.TrackInteractionMode
+import com.example.data.TrackObjectAction
 import com.example.data.branchIdOfAction
 import com.example.data.imageNames
 import com.example.data.moveActionToBranch
@@ -663,5 +666,356 @@ class BranchAndBannedImageTest {
         assertEquals(0.85f, restored.bannedThreshold)
         assertEquals(75, restored.bannedAvoidRadiusPx)
         assertArrayEquals(fakePngs["global_ban.png"], decoded.images["global_ban.png"])
+    }
+
+    @Test
+    fun globalBannedGuard_clickActionNearBannedRedirectsToSafeSimilarObject() = runTest {
+        val screen = blankScreen(240, 160)
+        val buttonPatch = makePatternFrame(24, 24, seed = 1)
+        val bannedPatch = makePatternFrame(24, 24, seed = 2)
+
+        // Button #1 at (30, 40) -> center (42, 52), right next to banned icon at (58, 40)
+        stamp(screen, buttonPatch, 30, 40)
+        stamp(screen, bannedPatch, 58, 40)
+        // Button #2 (visually identical!) at (170, 90) -> center (182, 102), safe from banned icon!
+        stamp(screen, buttonPatch, 170, 90)
+
+        val rt = FakeRuntime(
+            frameProvider = { screen },
+            templates = mapOf("banned.png" to PreparedTemplate("banned.png", bannedPatch)),
+            screenWidth = 240,
+            screenHeight = 160
+        )
+        val macro = Macro(
+            loopCount = 1,
+            sourceWidth = 240,
+            sourceHeight = 160,
+            bannedGuardEnabled = true,
+            bannedImages = listOf("banned.png"),
+            bannedThreshold = 0.80f,
+            bannedMode = BannedImageMode.AVOID_MATCH_AREA,
+            bannedAvoidRadiusPx = 45,
+            actions = listOf(
+                ClickAction(x = 42, y = 52, delayAfterMs = 0)
+            )
+        )
+
+        MacroRunner(rt).run(macro)
+
+        assertEquals("Should redirect click to safe similar object instead of canceling", 1, rt.clicks.size)
+        val (cx, cy, _) = rt.clicks.single()
+        assertTrue("Expected redirected click X near 182, got $cx", kotlin.math.abs(cx - 182) <= 3)
+        assertTrue("Expected redirected click Y near 102, got $cy", kotlin.math.abs(cy - 102) <= 3)
+        assertTrue(rt.logs.any { it.contains("dialihkan ke objek serupa aman") })
+    }
+
+    @Test
+    fun globalBannedGuard_clickActionNearBannedBlocksWhenNoSafeSimilarExists() = runTest {
+        val screen = blankScreen(240, 160)
+        val buttonPatch = makePatternFrame(24, 24, seed = 1)
+        val bannedPatch = makePatternFrame(24, 24, seed = 2)
+
+        // Only Button #1 next to banned icon — no safe copy anywhere on screen!
+        stamp(screen, buttonPatch, 30, 40)
+        stamp(screen, bannedPatch, 58, 40)
+
+        val rt = FakeRuntime(
+            frameProvider = { screen },
+            templates = mapOf("banned.png" to PreparedTemplate("banned.png", bannedPatch)),
+            screenWidth = 240,
+            screenHeight = 160
+        )
+        val macro = Macro(
+            loopCount = 1,
+            sourceWidth = 240,
+            sourceHeight = 160,
+            bannedGuardEnabled = true,
+            bannedImages = listOf("banned.png"),
+            bannedThreshold = 0.80f,
+            bannedMode = BannedImageMode.AVOID_MATCH_AREA,
+            bannedAvoidRadiusPx = 45,
+            actions = listOf(
+                ClickAction(x = 42, y = 52, delayAfterMs = 0)
+            )
+        )
+
+        MacroRunner(rt).run(macro)
+
+        assertTrue("Click must remain blocked when no safe similar target exists", rt.clicks.isEmpty())
+        assertTrue(rt.logs.any { it.contains("DIBLOKIR") })
+    }
+
+    @Test
+    fun imageAction_offsetLandingOnBannedSkipsFirstCopyAndClicksSafeSecondCopy() = runTest {
+        val screen = blankScreen(260, 180)
+        val targetPatch = makePatternFrame(24, 24, seed = 1)
+        val bannedPatch = makePatternFrame(24, 24, seed = 2)
+
+        // Copy #1 at (20, 40) -> center (32, 52); offset +40 lands at (72, 52) right on banned icon [60..84]!
+        // Notice target box [20..44] itself does NOT overlap [60..84] ± 10 — only the click offset does!
+        stamp(screen, targetPatch, 20, 40)
+        stamp(screen, bannedPatch, 60, 40)
+        // Copy #2 at (150, 100) -> center (162, 112); offset +40 lands safely at (202, 112)
+        stamp(screen, targetPatch, 150, 100)
+
+        val rt = FakeRuntime(
+            frameProvider = { screen },
+            templates = mapOf(
+                "target.png" to PreparedTemplate("target.png", targetPatch),
+                "banned.png" to PreparedTemplate("banned.png", bannedPatch)
+            ),
+            screenWidth = 260,
+            screenHeight = 180
+        )
+        val macro = Macro(
+            loopCount = 1,
+            sourceWidth = 260,
+            sourceHeight = 180,
+            bannedGuardEnabled = true,
+            bannedImages = listOf("banned.png"),
+            bannedThreshold = 0.80f,
+            bannedMode = BannedImageMode.AVOID_MATCH_AREA,
+            bannedAvoidRadiusPx = 10,
+            actions = listOf(
+                ImageAction(
+                    imageName = "target.png",
+                    threshold = 0.80f,
+                    timeoutMs = 0,
+                    delayAfterMs = 0,
+                    clickOnFound = true,
+                    offsetX = 40,
+                    offsetY = 0
+                )
+            )
+        )
+
+        MacroRunner(rt).run(macro)
+
+        assertEquals(1, rt.clicks.size)
+        val (cx, cy, _) = rt.clicks.single()
+        assertTrue("Expected safe offset click X near 202, got $cx", kotlin.math.abs(cx - 202) <= 3)
+        assertTrue("Expected safe offset click Y near 112, got $cy", kotlin.math.abs(cy - 112) <= 3)
+    }
+
+    @Test
+    fun imageAction_multiScaleAvoidsBannedCopyAndClicksSafeScaledCopy() = runTest {
+        val screen = blankScreen(240, 160)
+        // High-res 32x32 target template with smooth large geometric features (no 3px checkerboard aliasing)
+        fun makeGeometricTarget(size: Int): Frame {
+            val px = IntArray(size * size)
+            for (y in 0 until size) {
+                for (x in 0 until size) {
+                    val nx = x.toDouble() / size
+                    val ny = y.toDouble() / size
+                    val argb = when {
+                        nx < 0.14 || nx > 0.86 || ny < 0.14 || ny > 0.86 -> 0xFF00E5FF.toInt()
+                        nx < 0.5 && ny < 0.5 -> 0xFF102A43.toInt()
+                        nx >= 0.5 && ny >= 0.5 -> 0xFF0284C7.toInt()
+                        kotlin.math.abs(nx - ny) < 0.16 -> 0xFFF8FAFC.toInt()
+                        else -> 0xFF1E3A8A.toInt()
+                    }
+                    px[y * size + x] = argb
+                }
+            }
+            return Frame(size, size, px)
+        }
+        val bigTargetTplFrame = makeGeometricTarget(32)
+        val exactScaledPatch = makeGeometricTarget(24)
+        val bannedPatch = makePatternFrame(24, 24, seed = 2)
+
+        // Copy #1 at (30, 40) next to banned icon at (58, 40)
+        stamp(screen, exactScaledPatch, 30, 40)
+        stamp(screen, bannedPatch, 58, 40)
+        // Copy #2 at (170, 90) safe!
+        stamp(screen, exactScaledPatch, 170, 90)
+
+        val rt = FakeRuntime(
+            frameProvider = { screen },
+            templates = mapOf(
+                "target_big.png" to PreparedTemplate("target_big.png", bigTargetTplFrame),
+                "banned.png" to PreparedTemplate("banned.png", bannedPatch)
+            ),
+            screenWidth = 240,
+            screenHeight = 160
+        )
+        val macro = Macro(
+            loopCount = 1,
+            sourceWidth = 240,
+            sourceHeight = 160,
+            autoScaleResolution = true,
+            bannedGuardEnabled = true,
+            bannedImages = listOf("banned.png"),
+            bannedThreshold = 0.80f,
+            bannedMode = BannedImageMode.AVOID_MATCH_AREA,
+            bannedAvoidRadiusPx = 45,
+            actions = listOf(
+                ImageAction(
+                    imageName = "target_big.png",
+                    threshold = 0.78f,
+                    timeoutMs = 0,
+                    delayAfterMs = 0,
+                    clickOnFound = true
+                )
+            )
+        )
+
+        MacroRunner(rt).run(macro)
+
+        assertEquals("Multi-scale search should click the safe scaled copy", 1, rt.clicks.size)
+        val (cx, cy, _) = rt.clicks.single()
+        assertTrue("Expected safe multi-scale click X near 182, got $cx", kotlin.math.abs(cx - 182) <= 5)
+        assertTrue("Expected safe multi-scale click Y near 102, got $cy", kotlin.math.abs(cy - 102) <= 5)
+    }
+
+    @Test
+    fun branchRouter_imageRuleAvoidsBannedCopyAndClicksSafeCopy() = runTest {
+        val screen = blankScreen(240, 160)
+        val targetPatch = makePatternFrame(24, 24, seed = 1)
+        val bannedPatch = makePatternFrame(24, 24, seed = 2)
+
+        stamp(screen, targetPatch, 30, 40)
+        stamp(screen, bannedPatch, 58, 40)
+        stamp(screen, targetPatch, 170, 90)
+
+        val rt = FakeRuntime(
+            frameProvider = { screen },
+            templates = mapOf(
+                "target.png" to PreparedTemplate("target.png", targetPatch),
+                "banned.png" to PreparedTemplate("banned.png", bannedPatch)
+            ),
+            screenWidth = 240,
+            screenHeight = 160
+        )
+        val macro = Macro(
+            loopCount = 1,
+            sourceWidth = 240,
+            sourceHeight = 160,
+            bannedGuardEnabled = true,
+            bannedImages = listOf("banned.png"),
+            bannedThreshold = 0.80f,
+            bannedMode = BannedImageMode.AVOID_MATCH_AREA,
+            bannedAvoidRadiusPx = 45,
+            actions = listOf(
+                BranchRouterAction(
+                    timeoutMs = 0,
+                    delayAfterMs = 0,
+                    rules = listOf(
+                        BranchRouteRule(
+                            label = "Cari Target Aman",
+                            conditionType = BranchConditionType.IMAGE,
+                            imageName = "target.png",
+                            threshold = 0.80f,
+                            clickOnFound = true,
+                            outcome = BranchOutcomeAction.CONTINUE
+                        )
+                    ),
+                    fallbackOutcome = BranchOutcomeAction.CONTINUE
+                )
+            )
+        )
+
+        MacroRunner(rt).run(macro)
+
+        assertEquals(1, rt.clicks.size)
+        val (cx, cy, _) = rt.clicks.single()
+        assertTrue("Expected router safe click X near 182, got $cx", kotlin.math.abs(cx - 182) <= 3)
+        assertTrue("Expected router safe click Y near 102, got $cy", kotlin.math.abs(cy - 102) <= 3)
+    }
+
+    @Test
+    fun textAction_ocrAvoidsTextBlockNearBannedAndClicksSafeCopy() = runTest {
+        val screen = blankScreen(240, 160)
+        val bannedPatch = makePatternFrame(24, 24, seed = 2)
+        stamp(screen, bannedPatch, 58, 40)
+
+        val rt = FakeRuntime(
+            frameProvider = { screen },
+            templates = mapOf("banned.png" to PreparedTemplate("banned.png", bannedPatch)),
+            textProvider = {
+                listOf(
+                    // First "Claim" sits right next to banned icon at (58, 40) -> MUST BE SKIPPED!
+                    OcrBlock("Claim", left = 25, top = 42, right = 55, bottom = 60),
+                    // Second "Claim" is far from banned icon -> SAFE TO CLICK!
+                    OcrBlock("Claim", left = 165, top = 92, right = 205, bottom = 112)
+                )
+            },
+            screenWidth = 240,
+            screenHeight = 160
+        )
+        val macro = Macro(
+            loopCount = 1,
+            sourceWidth = 240,
+            sourceHeight = 160,
+            bannedGuardEnabled = true,
+            bannedImages = listOf("banned.png"),
+            bannedThreshold = 0.80f,
+            bannedMode = BannedImageMode.AVOID_MATCH_AREA,
+            bannedAvoidRadiusPx = 45,
+            actions = listOf(
+                TextAction(
+                    query = "Claim",
+                    compareMode = TextCompareMode.CONTAINS,
+                    clickOnFound = true,
+                    timeoutMs = 0,
+                    delayAfterMs = 0
+                )
+            )
+        )
+
+        MacroRunner(rt).run(macro)
+
+        assertEquals(1, rt.clicks.size)
+        val (cx, cy, _) = rt.clicks.single()
+        assertTrue("Expected safe OCR click X near 185, got $cx", kotlin.math.abs(cx - 185) <= 3)
+        assertTrue("Expected safe OCR click Y near 102, got $cy", kotlin.math.abs(cy - 102) <= 3)
+    }
+
+    @Test
+    fun trackObjectAction_avoidsBannedCopyAndLocksOntoSafeCopy() = runTest {
+        val screen = blankScreen(240, 160)
+        val targetPatch = makePatternFrame(24, 24, seed = 1)
+        val bannedPatch = makePatternFrame(24, 24, seed = 2)
+
+        stamp(screen, targetPatch, 30, 40)
+        stamp(screen, bannedPatch, 58, 40)
+        stamp(screen, targetPatch, 170, 90)
+
+        val rt = FakeRuntime(
+            frameProvider = { screen },
+            templates = mapOf(
+                "target.png" to PreparedTemplate("target.png", targetPatch),
+                "banned.png" to PreparedTemplate("banned.png", bannedPatch)
+            ),
+            screenWidth = 240,
+            screenHeight = 160
+        )
+        val macro = Macro(
+            loopCount = 1,
+            sourceWidth = 240,
+            sourceHeight = 160,
+            bannedGuardEnabled = true,
+            bannedImages = listOf("banned.png"),
+            bannedThreshold = 0.80f,
+            bannedMode = BannedImageMode.AVOID_MATCH_AREA,
+            bannedAvoidRadiusPx = 45,
+            actions = listOf(
+                TrackObjectAction(
+                    imageName = "target.png",
+                    threshold = 0.80f,
+                    timeoutMs = 0,
+                    delayAfterMs = 0,
+                    interactionMode = TrackInteractionMode.TAP_ONCE,
+                    useColorMatch = false,
+                    prioritizeMotion = false
+                )
+            )
+        )
+
+        MacroRunner(rt).run(macro)
+
+        assertEquals(1, rt.clicks.size)
+        val (cx, cy, _) = rt.clicks.single()
+        assertTrue("Expected TrackObject safe click X near 182, got $cx", kotlin.math.abs(cx - 182) <= 3)
+        assertTrue("Expected TrackObject safe click Y near 102, got $cy", kotlin.math.abs(cy - 102) <= 3)
     }
 }

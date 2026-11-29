@@ -266,4 +266,94 @@ class VisionAiPluginIntegrationTest {
         assertTrue("Expected AI diagnosis in headline: ${result.headline}", result.headline.contains("Pop-up promo"))
         assertEquals(0, rt.clicks.size) // dryRun never physically clicks recovery button
     }
+
+    @Test
+    fun tier2AiRefiner_filtersOutBannedCandidatesAndRescuesSafeCopy() = runBlocking {
+        // Build 240x160 frame with:
+        // - Copy #1 (exact match, NCC ~1.0) at (25, 30), right next to banned icon at (50, 30)
+        // - Copy #2 (slightly noisy/glowing copy, NCC ~0.72 < 0.90) at (170, 95), FAR from banned icon!
+        val w = 240
+        val h = 160
+        val pixels = IntArray(w * h) { 0xFF101820.toInt() }
+        val patchSize = 20
+        val tplPx = IntArray(patchSize * patchSize)
+        val banPx = IntArray(patchSize * patchSize)
+        for (y in 0 until patchSize) {
+            for (x in 0 until patchSize) {
+                val isBorder = x < 3 || x >= patchSize - 3 || y < 3 || y >= patchSize - 3
+                val isDiag = kotlin.math.abs(x - y) <= 2
+                val isCross = (x in 8..11) && (y in 5..14)
+                val targetArgb = when {
+                    isBorder -> 0xFF00E5FF.toInt()
+                    isCross -> 0xFFFFFFFF.toInt()
+                    isDiag -> 0xFF38BDF8.toInt()
+                    else -> 0xFF0F172A.toInt()
+                }
+                val banArgb = if ((x == y) || (x + y == patchSize - 1)) 0xFFFF1744.toInt() else 0xFFFFEA00.toInt()
+                tplPx[y * patchSize + x] = targetArgb
+                banPx[y * patchSize + x] = banArgb
+                // Stamp Copy #1 near banned icon
+                pixels[(30 + y) * w + (25 + x)] = targetArgb
+                pixels[(30 + y) * w + (50 + x)] = banArgb
+                // Stamp Copy #2 with realistic glowing highlight overlay on one corner so Tier 1 NCC ~0.78 < 0.92
+                val glowed = if (x in 11..16 && y in 4..10) 0xFFFEF08A.toInt() else targetArgb
+                pixels[(95 + y) * w + (170 + x)] = glowed
+            }
+        }
+        val frame = Frame(w, h, pixels)
+        val tpl = PreparedTemplate("btn.png", Frame(patchSize, patchSize, tplPx))
+        val banTpl = PreparedTemplate("ban.png", Frame(patchSize, patchSize, banPx))
+        var seenCandidates: List<AiMatchCandidate> = emptyList()
+        val rt = FakeAiRuntime(
+            screenWidth = w,
+            screenHeight = h,
+            frame = frame,
+            templates = mutableMapOf("btn.png" to tpl, "ban.png" to banTpl),
+            refineHandler = { cands ->
+                seenCandidates = cands
+                val c = cands.first()
+                AiMatchVerdict(
+                    accepted = true,
+                    aiScore = 0.89,
+                    bestX = c.x,
+                    bestY = c.y,
+                    width = c.width,
+                    height = c.height,
+                    reason = "AI rescue safe copy"
+                )
+            }
+        )
+        val macro = Macro(
+            name = "AI + Banned Safe Copy",
+            sourceWidth = w,
+            sourceHeight = h,
+            bannedGuardEnabled = true,
+            bannedImages = listOf("ban.png"),
+            bannedThreshold = 0.80f,
+            bannedMode = BannedImageMode.AVOID_MATCH_AREA,
+            bannedAvoidRadiusPx = 40,
+            aiConfig = AiPluginConfig(enabled = true, enhanceImageDetection = true, guardDisabledButtons = false),
+            actions = listOf(
+                ImageAction(
+                    imageName = "btn.png",
+                    threshold = 0.92f,
+                    timeoutMs = 0,
+                    delayAfterMs = 0,
+                    clickOnFound = true
+                )
+            )
+        )
+
+        MacroRunner(rt).run(macro)
+
+        assertTrue("AI should receive only safe candidates away from banned icon, got $seenCandidates", seenCandidates.isNotEmpty())
+        assertTrue(
+            "Banned copy near (25,30) must have been filtered out before AI call: $seenCandidates",
+            seenCandidates.none { it.x < 60 && it.y < 60 }
+        )
+        assertEquals(1, rt.clicks.size)
+        val (cx, cy) = rt.clicks.single()
+        assertTrue("Expected AI-rescued safe click X near 180, got $cx", kotlin.math.abs(cx - 180) <= 4)
+        assertTrue("Expected AI-rescued safe click Y near 105, got $cy", kotlin.math.abs(cy - 105) <= 4)
+    }
 }
