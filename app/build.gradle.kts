@@ -12,8 +12,8 @@ android {
     applicationId = "com.aistudio.taplua.kxmzqr"
     minSdk = 24
     targetSdk = 36
-    versionCode = 32
-    versionName = "2.24.0"
+    versionCode = 33
+    versionName = "2.24.1"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
