@@ -106,6 +106,8 @@ class OverlayMacroSettingsView(
     private var showAllMarkersPreview: Boolean,
     initialTab: Int = 0,
     initialEditActionId: String? = null,
+    initialBranchId: String = "",
+    initialTestResult: ActionTestResult? = null,
     private val maxFreeAccounts: Int? = null,
     private val isPremium: Boolean = true,
     private val onSwitchMacro: (Macro) -> Unit,
@@ -126,6 +128,7 @@ class OverlayMacroSettingsView(
     private val onPickTargetOnScreen: (actionId: String) -> Unit,
     private val onPickRegionOnScreen: (actionId: String) -> Unit,
     private val onAddBranchClickTargetOnScreen: (parentId: String, slot: Slot, isStuckBranch: Boolean) -> Unit,
+    private val onTestAction: (action: Action, dryRun: Boolean, reopenEditActionId: String?, reopenTab: Int, reopenBranchId: String) -> Unit = { _, _, _, _, _ -> },
     private val onClose: () -> Unit
 ) : LinearLayout(context) {
 
@@ -133,7 +136,8 @@ class OverlayMacroSettingsView(
     private fun dp(v: Int): Int = (v * d).toInt()
 
     private var activeTab = initialTab // 0 = Setelan, 1 = Aksi, 2 = Anti-Macet, 3 = Banned, 4 = Akun
-    private var selectedBranchId: String = "" // "" = Jalur Utama
+    private var selectedBranchId: String = initialBranchId // "" = Jalur Utama
+    private var lastTestResult: ActionTestResult? = initialTestResult
     private var showCreateBranchInline: Boolean = false
     private var moveBranchActionId: String? = null
     private var editingActionId: String? = initialEditActionId
@@ -836,6 +840,7 @@ class OverlayMacroSettingsView(
     // ---- TAB 2: Complete Main Action Tree ----
 
     private fun buildActionList() {
+        lastTestResult?.let { bodyContainer.addView(buildTestResultCard(it)) }
         val branchScroll = HorizontalScrollView(context).apply {
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(6)
@@ -1000,6 +1005,7 @@ class OverlayMacroSettingsView(
     // ---- TAB 3: Out-of-Band Anti-Macet (Watchdog) Actions ----
 
     private fun buildWatchdogTab() {
+        lastTestResult?.let { bodyContainer.addView(buildTestResultCard(it)) }
         val infoBox = TextView(context).apply {
             text = "🛡 Aksi di luar aksi utama. Otomatis aktif jika aksi utama macet melebihi batas detik."
             setTextColor(Color.parseColor("#FDBA74"))
@@ -1324,6 +1330,7 @@ class OverlayMacroSettingsView(
     // ---- TAB 5: Universal Multi-Account Switcher (OCR + Auto-Scroll / Clone App / Hybrid) ----
 
     private fun buildAccountSwitchTab() {
+        lastTestResult?.let { bodyContainer.addView(buildTestResultCard(it)) }
         val cfg = macro.accountSwitch
         val infoBox = TextView(context).apply {
             text = "👥 Ganti Akun Universal (Semua Game, Tanpa Root). Mendukung OCR Daftar Akun + Auto-Scroll, Ganti Clone App / Dual App, atau Hybrid."
@@ -1939,6 +1946,10 @@ class OverlayMacroSettingsView(
         row.addView(makeSmallIconBtn(if (action.enabled) "ON" else "OFF", if (action.enabled) "#059669" else "#475569") {
             onUpdateAction(action.id) { it.withEnabled(!action.enabled) }
         })
+        row.addView(makeSmallIconBtn("▶", "#10B981") {
+            val useDryRun = ActionTestCapabilities.supportsDryRunToggle(action)
+            onTestAction(action, useDryRun, null, activeTab, selectedBranchId)
+        })
         row.addView(makeSmallIconBtn("✎", "#0284C7") {
             editingActionId = action.id
             rebuildBody()
@@ -2171,19 +2182,24 @@ class OverlayMacroSettingsView(
                 setOnClickListener {
                     val defaultImg = store.images.value.firstOrNull()?.name.orEmpty()
                     val rawCreated = k.create(screenW, screenH, imageName = defaultImg)
+                    val targetBranchId = ref.parentId
+                        ?.let { macro.branchIdOfAction(it) }
+                        ?: selectedBranchId
                     val created = if (rawCreated is GoToBranchAction) {
-                        val suggested = macro.branches.firstOrNull { it.id != selectedBranchId } ?: macro.branches.firstOrNull()
+                        val suggested = macro.branches.firstOrNull { it.id != targetBranchId } ?: macro.branches.firstOrNull()
                         if (suggested != null) rawCreated.copy(targetBranchId = suggested.id, targetBranchName = suggested.name)
                         else rawCreated
                     } else rawCreated
+                    // Clear picker state & focus new editor BEFORE onAddAction synchronously refreshes the view
+                    addPickerRef = null
+                    addPickerForStuck = false
+                    addPickerForSwitchAccount = false
+                    editingActionId = if (k == ActionKind.STOP || k == ActionKind.RESTART) null else created.id
                     if (forSwitchAccount) {
                         onAddSwitchAccountAction(ref, created)
                     } else {
-                        onAddAction(ref, created, forStuck, selectedBranchId)
+                        onAddAction(ref, created, forStuck, targetBranchId)
                     }
-                    addPickerRef = null
-                    addPickerForSwitchAccount = false
-                    editingActionId = if (k == ActionKind.STOP || k == ActionKind.RESTART) null else created.id
                 }
             }
             item.addView(TextView(context).apply {
@@ -2220,6 +2236,29 @@ class OverlayMacroSettingsView(
             typeface = Typeface.DEFAULT_BOLD
         })
         bodyContainer.addView(nav)
+
+        lastTestResult?.let {
+            bodyContainer.addView(buildTestResultCard(it, reopenEditActionId = action.id))
+        }
+
+        var triggerSaveForTest: (() -> Unit)? = null
+        var testDraftIntercept: ((Action) -> Unit)? = null
+
+        bodyContainer.addView(buildActionTestBar(action) { dryRun ->
+            val trigger = triggerSaveForTest
+            if (trigger != null) {
+                testDraftIntercept = { draft ->
+                    onTestAction(draft, dryRun, action.id, activeTab, selectedBranchId)
+                }
+                trigger()
+                if (testDraftIntercept != null) {
+                    testDraftIntercept = null
+                    onTestAction(action, dryRun, action.id, activeTab, selectedBranchId)
+                }
+            } else {
+                onTestAction(action, dryRun, action.id, activeTab, selectedBranchId)
+            }
+        })
 
         val chanceF = addNumberRow(bodyContainer, "Peluang Random Event (0-100%)", action.chancePercent.toString())
 
@@ -2315,6 +2354,17 @@ class OverlayMacroSettingsView(
 
         fun saveEdited(transform: (Action) -> Action) {
             val pct = (chanceF.text.toString().toIntOrNull() ?: action.chancePercent).coerceIn(0, 100)
+            val intercept = testDraftIntercept
+            if (intercept != null) {
+                testDraftIntercept = null
+                val latest = macro.findAnyAction(action.id) ?: action
+                val draft = transform(latest).withChancePercent(pct)
+                if (!isMacroEffectivelyLocked(macro)) {
+                    onUpdateAction(action.id) { cur -> transform(cur).withChancePercent(pct) }
+                }
+                intercept(draft)
+                return
+            }
             val cleanBotId = com.example.data.RemoteIdSanitizer.sanitize(botIdField.text.toString())
             val nextRemoteCtrl = if (botEnableCheck.isChecked && cleanBotId.isNotEmpty()) {
                 existingCtrl.copy(
@@ -2331,6 +2381,11 @@ class OverlayMacroSettingsView(
             onUpdateMacro(updatedMacro)
             editingActionId = null
             rebuildBody()
+        }
+
+        fun addSaveActionBtn(onClick: () -> Unit) {
+            triggerSaveForTest = onClick
+            this@OverlayMacroSettingsView.addSaveActionBtn(onClick)
         }
 
         when (action) {
@@ -4302,6 +4357,10 @@ class OverlayMacroSettingsView(
                         onPickTargetOnScreen(child.id)
                     })
                 }
+                row.addView(makeSmallIconBtn("▶", "#10B981") {
+                    val useDryRun = ActionTestCapabilities.supportsDryRunToggle(child)
+                    onTestAction(child, useDryRun, parentId, activeTab, selectedBranchId)
+                })
                 row.addView(makeSmallIconBtn("✎", "#0284C7") {
                     editingActionId = child.id
                     rebuildBody()
@@ -4377,6 +4436,154 @@ class OverlayMacroSettingsView(
                 bottomMargin = dp(4)
             }
         })
+    }
+
+    private fun buildActionTestBar(
+        action: Action,
+        onTrigger: (dryRun: Boolean) -> Unit
+    ): LinearLayout {
+        val wrapper = LinearLayout(context).apply {
+            orientation = VERTICAL
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0B2030"))
+                cornerRadius = dp(10).toFloat()
+                setStroke(dp(1), Color.parseColor("#0EA5E9"))
+            }
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        val supportsDry = ActionTestCapabilities.supportsDryRunToggle(action)
+        val btnRow = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+        }
+        if (supportsDry) {
+            btnRow.addView(
+                makeBtn("🧪 Cek Saja", "#0369A1", marginEndDp = 6) { onTrigger(true) },
+                LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) }
+            )
+            btnRow.addView(
+                makeBtn("▶ Uji Penuh", "#059669", marginEndDp = 0) { onTrigger(false) },
+                LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+            )
+        } else {
+            btnRow.addView(
+                makeBtn("▶ Uji Aksi Ini di Layar", "#059669", marginEndDp = 0) { onTrigger(false) },
+                LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+            )
+        }
+        wrapper.addView(btnRow)
+        wrapper.addView(TextView(context).apply {
+            text = if (supportsDry) {
+                "Cek Saja: uji deteksi/logika + Visual Debug tanpa sentuh • Uji Penuh: jalankan langsung."
+            } else {
+                "Menutup panel sebentar, menjalankan aksi ini dengan Visual Debug, lalu menampilkan hasilnya."
+            }
+            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 9.5f
+            setPadding(0, dp(4), 0, 0)
+        })
+        return wrapper
+    }
+
+    private fun buildTestResultCard(
+        result: ActionTestResult,
+        reopenEditActionId: String? = null
+    ): LinearLayout {
+        val (bgHex, strokeHex, icon) = when {
+            result.cancelled -> Triple("#2A1E05", "#F59E0B", "⏹")
+            result.success -> Triple("#062B22", "#10B981", "✅")
+            else -> Triple("#2C0D12", "#EF4444", "❌")
+        }
+        val card = LinearLayout(context).apply {
+            orientation = VERTICAL
+            setPadding(dp(9), dp(7), dp(9), dp(7))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(bgHex))
+                cornerRadius = dp(10).toFloat()
+                setStroke(dp(1), Color.parseColor(strokeHex))
+            }
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        val header = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(4)
+            }
+        }
+        val modeTag = if (result.dryRun) "Cek Saja" else "Uji Penuh"
+        header.addView(TextView(context).apply {
+            text = "$icon Uji ${result.actionKindLabel} • $modeTag • ${result.elapsedMs}ms"
+            setTextColor(Color.parseColor(strokeHex))
+            textSize = 10.5f
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) }
+        })
+        header.addView(makeSmallIconBtn("✕", "#334155", marginEndDp = 0) {
+            lastTestResult = null
+            AutomationCoordinator.clearLastActionTestResult()
+            rebuildBody()
+        })
+        card.addView(header)
+
+        card.addView(TextView(context).apply {
+            text = result.headline
+            setTextColor(Color.WHITE)
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+        })
+
+        val cleanDetails = result.details.trim()
+        if (cleanDetails.isNotBlank() && cleanDetails != result.headline.trim()) {
+            card.addView(TextView(context).apply {
+                text = cleanDetails
+                setTextColor(Color.parseColor("#CBD5E1"))
+                textSize = 9.5f
+                maxLines = 4
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(0, dp(3), 0, 0)
+            })
+        }
+
+        val testedAction = macro.findAnyAction(result.actionId)
+        if (testedAction != null) {
+            val actionRow = LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(6)
+                }
+            }
+            val showFullBtn = result.dryRun && ActionTestCapabilities.supportsDryRunToggle(testedAction)
+            actionRow.addView(
+                makeBtn(
+                    if (result.dryRun) "↻ Cek Ulang" else "↻ Uji Ulang",
+                    "#334155",
+                    marginEndDp = if (showFullBtn) 6 else 0
+                ) {
+                    onTestAction(testedAction, result.dryRun, reopenEditActionId, activeTab, selectedBranchId)
+                },
+                LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (showFullBtn) marginEnd = dp(6)
+                }
+            )
+            if (showFullBtn) {
+                actionRow.addView(
+                    makeBtn("▶ Uji Penuh", "#059669", marginEndDp = 0) {
+                        onTestAction(testedAction, false, reopenEditActionId, activeTab, selectedBranchId)
+                    },
+                    LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+                )
+            }
+            card.addView(actionRow)
+        }
+        return card
     }
 
     private fun buildQuickImageSwapView(action: Action) {

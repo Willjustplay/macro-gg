@@ -44,6 +44,7 @@ import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.data.Action
+import com.example.data.CheckVariableAction
 import com.example.data.ClickAction
 import com.example.data.ColorAction
 import com.example.data.ContainerRef
@@ -56,15 +57,19 @@ import com.example.data.MacroSecurity
 import com.example.data.RecordedGesture
 import com.example.data.Region
 import com.example.data.ResolutionScaler
+import com.example.data.SelectAccountAction
 import com.example.data.Slot
 import com.example.data.SwipeAction
 import com.example.data.TextAction
 import com.example.data.TrackInteractionMode
 import com.example.data.TrackObjectAction
 import com.example.data.ZoomAction
+import com.example.data.branchDisplayName
+import com.example.data.branchIdOfAction
+import com.example.data.findAnyActionWithSlot
 import com.example.data.isStuckAction
 import com.example.data.isSwitchAccountAction
-import com.example.data.walkWithSlot
+import com.example.data.kind
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -144,6 +149,8 @@ class FloatingOverlayService : Service() {
 
     private var matchBoxView: MatchHighlightView? = null
     private var visualDebugView: VisualDebugOverlayView? = null
+    private var actionTestPillView: View? = null
+    private var actionTestLingerVisualDebug: Boolean = false
     private var swipePathView: SwipePathOverlayView? = null
     private val markerViews = mutableListOf<Pair<View, WindowManager.LayoutParams>>()
 
@@ -752,11 +759,19 @@ class FloatingOverlayService : Service() {
         }
     }
 
-    private fun showMacroSettingsPanel(initialTab: Int = 0, initialEditActionId: String? = null) {
+    private fun showMacroSettingsPanel(
+        initialTab: Int = 0,
+        initialEditActionId: String? = null,
+        initialBranchId: String = "",
+        initialTestResult: ActionTestResult? = null
+    ) {
         dismissMacroSettingsPanel()
         dismissMarkerEditor()
         refreshScreenSize()
         val macro = AutomationCoordinator.activeMacro.value
+        val resolvedBranchId = initialBranchId.ifBlank {
+            initialEditActionId?.let { macro.branchIdOfAction(it) }.orEmpty()
+        }
         val panel = OverlayMacroSettingsView(
             context = this,
             macro = macro,
@@ -766,6 +781,8 @@ class FloatingOverlayService : Service() {
             showAllMarkersPreview = showAllMarkersPreview,
             initialTab = initialTab,
             initialEditActionId = initialEditActionId,
+            initialBranchId = resolvedBranchId,
+            initialTestResult = initialTestResult,
             onSwitchMacro = { selected ->
                 AutomationCoordinator.selectMacro(selected)
                 Toast.makeText(this, "Macro aktif: ${selected.name}", Toast.LENGTH_SHORT).show()
@@ -774,7 +791,7 @@ class FloatingOverlayService : Service() {
                 showAllMarkersPreview = show
                 val snap = AutomationCoordinator.activeMacro.value
                 rebuildTargetMarkers(
-                    snap.actions,
+                    snap,
                     isRunning = AutomationCoordinator.engineState.value == EngineState.RUNNING
                 )
             },
@@ -864,14 +881,25 @@ class FloatingOverlayService : Service() {
                     durationMs = tapMs,
                     delayAfterMs = 250L
                 )
-                val isSwitchParent = AutomationCoordinator.activeMacro.value.isSwitchAccountAction(parentId)
+                val activeMacro = AutomationCoordinator.activeMacro.value
+                val isSwitchParent = activeMacro.isSwitchAccountAction(parentId)
+                val ownerBranchId = activeMacro.branchIdOfAction(parentId).orEmpty()
                 when {
                     isSwitchParent -> AutomationCoordinator.addSwitchAccountActionFromOverlay(ContainerRef(parentId, slot), created, screenWidth, screenHeight)
                     isStuckBranch -> AutomationCoordinator.addStuckActionFromOverlay(ContainerRef(parentId, slot), created, screenWidth, screenHeight)
-                    else -> AutomationCoordinator.addActionFromOverlay(ContainerRef(parentId, slot), created, screenWidth, screenHeight)
+                    else -> AutomationCoordinator.addActionFromOverlay(ContainerRef(parentId, slot), created, screenWidth, screenHeight, ownerBranchId)
                 }
                 dismissMacroSettingsPanel()
                 launchTargetPicker(created.id, reopenSettingsActionId = parentId)
+            },
+            onTestAction = { actionToTest, dryRun, reopenEditActionId, reopenTab, reopenBranchId ->
+                launchActionTest(
+                    action = actionToTest,
+                    dryRun = dryRun,
+                    reopenEditActionId = reopenEditActionId,
+                    reopenTab = reopenTab,
+                    reopenBranchId = reopenBranchId
+                )
             },
             onClose = { dismissMacroSettingsPanel() }
         )
@@ -901,6 +929,153 @@ class FloatingOverlayService : Service() {
         macroSettingsParams = null
     }
 
+    // ---- Per-Action Overlay Tester (Test Any Action Directly on Live Screen) ----
+
+    private fun launchActionTest(
+        action: Action,
+        dryRun: Boolean,
+        reopenEditActionId: String?,
+        reopenTab: Int,
+        reopenBranchId: String
+    ) {
+        if (AutomationCoordinator.engineState.value == EngineState.RUNNING ||
+            AutomationCoordinator.engineState.value == EngineState.PAUSED
+        ) {
+            Toast.makeText(this, "Hentikan macro terlebih dahulu sebelum menguji aksi.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (AutomationCoordinator.isTestingAction.value) {
+            Toast.makeText(this, "Pengujian aksi lain masih berjalan.", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val activeMacro = AutomationCoordinator.activeMacro.value
+        if (AutomationCoordinator.actionNeedsAccessibility(activeMacro, action, dryRun) &&
+            !MacroAccessibilityService.isConnected.value
+        ) {
+            val errResult = ActionTestResult(
+                actionId = action.id,
+                actionKindLabel = action.kind.label,
+                dryRun = dryRun,
+                success = false,
+                headline = "Layanan Aksesibilitas belum aktif. Aktifkan dulu di Setelan Android untuk menguji aksi sentuhan ini."
+            )
+            showMacroSettingsPanel(
+                initialTab = reopenTab,
+                initialEditActionId = reopenEditActionId,
+                initialBranchId = reopenBranchId,
+                initialTestResult = errResult
+            )
+            return
+        }
+
+        if (AutomationCoordinator.actionNeedsScreenCapture(activeMacro, action, dryRun) &&
+            !ScreenCaptureService.isCapturing.value
+        ) {
+            dismissMacroSettingsPanel()
+            Toast.makeText(this, "Izinkan tangkap layar untuk menguji '${action.kind.label}'", Toast.LENGTH_SHORT).show()
+            ScreenCapturePermissionActivity.request(this) {
+                mainHandler.post {
+                    launchActionTest(action, dryRun, reopenEditActionId, reopenTab, reopenBranchId)
+                }
+            }
+            return
+        }
+
+        dismissMacroSettingsPanel()
+        dismissMarkerEditor()
+        if (isOverlayHidden) exitHideButtonsMode()
+        refreshScreenSize()
+
+        actionTestLingerVisualDebug = true
+        updateVisualDebugOverlay(true)
+        setOverlayChromeVisibility(View.INVISIBLE)
+        showActionTestPill(action, dryRun)
+
+        serviceScope.launch {
+            var testResult: ActionTestResult? = null
+            try {
+                // Allow overlay panel and chrome to disappear cleanly before capturing screen or tapping
+                delay(180L)
+                val res = AutomationCoordinator.testSingleActionFromOverlay(
+                    action = action,
+                    screenWidth = screenWidth,
+                    screenHeight = screenHeight,
+                    dryRun = dryRun
+                )
+                testResult = res
+                // Keep Visual Debug overlay visible briefly so user sees detection boxes / swipe path
+                if (!res.cancelled) {
+                    delay(650L)
+                }
+            } finally {
+                dismissActionTestPill()
+                actionTestLingerVisualDebug = false
+                updateVisualDebugOverlay(AutomationCoordinator.visualDebugEnabled.value)
+                setOverlayChromeVisibility(View.VISIBLE)
+                applyMarkerVisibility()
+            }
+            showMacroSettingsPanel(
+                initialTab = reopenTab,
+                initialEditActionId = reopenEditActionId,
+                initialBranchId = reopenBranchId,
+                initialTestResult = testResult
+            )
+        }
+    }
+
+    private fun showActionTestPill(action: Action, dryRun: Boolean) {
+        dismissActionTestPill()
+        val modeLabel = if (dryRun) "Cek Saja" else "Uji Penuh"
+        val pill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(7), dp(8), dp(7))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#EC0F172A"))
+                cornerRadius = dp(20).toFloat()
+                setStroke(dp(1), Color.parseColor(if (dryRun) "#38BDF8" else "#10B981"))
+            }
+            elevation = dp(8).toFloat()
+        }
+        pill.addView(TextView(this).apply {
+            text = "🧪 $modeLabel: ${action.kind.label}"
+            setTextColor(Color.WHITE)
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(10) }
+        })
+        pill.addView(makeCompactButton("■ Batal", "#DC2626", marginEndDp = 0) {
+            AutomationCoordinator.cancelActionTest()
+        })
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            overlayType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = dp(36)
+        }
+        if (safeAddView(pill, params)) {
+            actionTestPillView = pill
+        }
+    }
+
+    private fun dismissActionTestPill() {
+        actionTestPillView?.let {
+            try { windowManager.removeView(it) } catch (_: Throwable) {}
+        }
+        actionTestPillView = null
+    }
+
     // ---- Interactive On-Screen Target Placement (Click / Swipe / Zoom / Color, incl. Then/Else) ----
 
     private fun launchTargetPicker(actionId: String, reopenSettingsActionId: String? = null) {
@@ -910,24 +1085,21 @@ class FloatingOverlayService : Service() {
         refreshScreenSize()
 
         val activeMacro = AutomationCoordinator.activeMacro.value
-        val found = activeMacro.actions
-            .walkWithSlot()
-            .firstOrNull { it.first.id == actionId }
-            ?: activeMacro.stuckActions
-                .walkWithSlot()
-                .firstOrNull { it.first.id == actionId }
+        val found = activeMacro.findAnyActionWithSlot(actionId)
         if (found == null) {
             Toast.makeText(this, "Aksi target tidak ditemukan.", Toast.LENGTH_SHORT).show()
             return
         }
         val (action, slot) = found
         val scaleTransform = ResolutionScaler.forMacro(activeMacro, screenWidth, screenHeight)
+        val ownerBranchId = activeMacro.branchIdOfAction(actionId).orEmpty()
+        val branchSuffix = if (ownerBranchId.isNotBlank()) " [${activeMacro.branchDisplayName(ownerBranchId)}]" else ""
         val slotSuffix = when (slot) {
             Slot.THEN -> " — Jika Ditemukan"
             Slot.ELSE -> " — Jika Tidak Ditemukan"
             Slot.BODY -> " — Perulangan"
             null -> ""
-        }
+        } + branchSuffix
         val accentHex = when (slot) {
             Slot.THEN -> "#10B981"
             Slot.ELSE -> "#F59E0B"
@@ -1037,7 +1209,12 @@ class FloatingOverlayService : Service() {
                     AutomationCoordinator.publishPickedPixel(nx1, ny1, hex)
                 }
                 dismissTargetPicker()
-                Toast.makeText(this, "Posisi target disimpan ($nx1, $ny1)", Toast.LENGTH_SHORT).show()
+                val savedMsg = if (isDual) {
+                    "Garis target disimpan ($nx1,$ny1) → ($nx2,$ny2)"
+                } else {
+                    "Posisi target disimpan ($nx1, $ny1)"
+                }
+                Toast.makeText(this, savedMsg, Toast.LENGTH_SHORT).show()
                 if (reopenSettingsActionId != null) {
                     val tabIdx = overlayTabForAction(reopenSettingsActionId)
                     showMacroSettingsPanel(initialTab = tabIdx, initialEditActionId = reopenSettingsActionId)
@@ -1508,7 +1685,7 @@ class FloatingOverlayService : Service() {
             }.collect { snap ->
                 updateControlBarUi(snap.state)
                 if (snap.mode == AutomationMode.MACRO) {
-                    rebuildTargetMarkers(snap.macro.actions, isRunning = snap.state == EngineState.RUNNING)
+                    rebuildTargetMarkers(snap.macro, isRunning = snap.state == EngineState.RUNNING)
                 } else {
                     clearTargetMarkers()
                 }
@@ -1633,7 +1810,7 @@ class FloatingOverlayService : Service() {
                 (visualDebugBtn?.background as? GradientDrawable)?.setColor(
                     Color.parseColor(if (enabled) "#0EA5E9" else "#334155")
                 )
-                updateVisualDebugOverlay(enabled)
+                updateVisualDebugOverlay(enabled || actionTestLingerVisualDebug)
             }
         }
 
@@ -1945,6 +2122,14 @@ class FloatingOverlayService : Service() {
                     collectEnabledWithSlot(a.thenActions, Slot.THEN, out)
                     collectEnabledWithSlot(a.elseActions, Slot.ELSE, out)
                 }
+                is SelectAccountAction -> {
+                    collectEnabledWithSlot(a.thenActions, Slot.THEN, out)
+                    collectEnabledWithSlot(a.elseActions, Slot.ELSE, out)
+                }
+                is CheckVariableAction -> {
+                    collectEnabledWithSlot(a.thenActions, Slot.THEN, out)
+                    collectEnabledWithSlot(a.elseActions, Slot.ELSE, out)
+                }
                 is LoopAction -> {
                     collectEnabledWithSlot(a.actions, Slot.BODY, out)
                 }
@@ -1954,19 +2139,24 @@ class FloatingOverlayService : Service() {
         return out
     }
 
-    private fun rebuildTargetMarkers(actions: List<Action>, isRunning: Boolean) {
+    private fun rebuildTargetMarkers(macro: Macro, isRunning: Boolean) {
         clearTargetMarkers()
         // Keep screen completely clean unless user is actively editing a target or turned on preview
         if (isRunning || (!showAllMarkersPreview && focusedMarkerActionId == null)) {
             return
         }
         refreshScreenSize()
-        val scaleTransform = ResolutionScaler.forMacro(AutomationCoordinator.activeMacro.value, screenWidth, screenHeight)
+        val scaleTransform = ResolutionScaler.forMacro(macro, screenWidth, screenHeight)
         val markerSize = dp(36)
         val half = markerSize / 2
         val baseFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
 
-        val allEntries = collectEnabledWithSlot(actions)
+        val allEntries = ArrayList<Pair<Action, Slot?>>().apply {
+            collectEnabledWithSlot(macro.actions, out = this)
+            macro.branches.forEach { b -> collectEnabledWithSlot(b.actions, out = this) }
+            collectEnabledWithSlot(macro.stuckActions, out = this)
+            collectEnabledWithSlot(macro.accountSwitch.switchActions, out = this)
+        }
         val enabledEntries = if (!showAllMarkersPreview && focusedMarkerActionId != null) {
             allEntries.filter { it.first.id == focusedMarkerActionId }
         } else {
@@ -2536,6 +2726,7 @@ class FloatingOverlayService : Service() {
     }
 
     override fun onDestroy() {
+        AutomationCoordinator.cancelActionTest()
         AutomationCoordinator.setOverlayActive(false)
         AutomationCoordinator.setAfkBlackScreenActive(false)
         afkController?.dismiss()
@@ -2544,6 +2735,8 @@ class FloatingOverlayService : Service() {
             try { windowManager.removeView(it) } catch (_: Throwable) {}
         }
         hiddenBubbleView = null
+        dismissActionTestPill()
+        actionTestLingerVisualDebug = false
         dismissMacroSettingsPanel()
         dismissCropOverlay()
         dismissTargetPicker()

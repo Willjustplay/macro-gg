@@ -202,6 +202,53 @@ fun Macro.findAnyAction(id: String): Action? =
         ?: stuckActions.findAction(id)
         ?: accountSwitch.switchActions.findAction(id)
 
+/**
+ * Finds [id] along with its immediate enclosing [Slot] (Then / Else / Body / null) across
+ * Jalur Utama, all named [Macro.branches], [Macro.stuckActions], and [Macro.accountSwitch] switchActions.
+ */
+fun Macro.findAnyActionWithSlot(id: String): Pair<Action, Slot?>? =
+    actions.walkWithSlot().firstOrNull { it.first.id == id }
+        ?: branches.firstNotNullOfOrNull { b -> b.actions.walkWithSlot().firstOrNull { it.first.id == id } }
+        ?: stuckActions.walkWithSlot().firstOrNull { it.first.id == id }
+        ?: accountSwitch.switchActions.walkWithSlot().firstOrNull { it.first.id == id }
+
+/**
+ * Inserts [action] into [ref] by automatically locating whichever container (Jalur Utama, named branch,
+ * stuckActions, or accountSwitch.switchActions) owns [ref.parentId]. When [ref.parentId] is null,
+ * appends to [defaultBranchId] (empty = Jalur Utama).
+ */
+fun Macro.insertIntoAnyContainer(
+    ref: ContainerRef,
+    action: Action,
+    defaultBranchId: String = ""
+): Macro {
+    val parentId = ref.parentId
+    if (parentId.isNullOrBlank() || ref.slot == null) {
+        return updateBranchActions(defaultBranchId) { it + action }
+    }
+    return when {
+        actions.findAction(parentId) != null ->
+            copy(actions = actions.insertInto(ref, action))
+        branches.any { it.actions.findAction(parentId) != null } ->
+            copy(
+                branches = branches.map { b ->
+                    if (b.actions.findAction(parentId) != null) {
+                        b.copy(actions = b.actions.insertInto(ref, action))
+                    } else b
+                }
+            )
+        stuckActions.findAction(parentId) != null ->
+            copy(stuckActions = stuckActions.insertInto(ref, action))
+        accountSwitch.switchActions.findAction(parentId) != null ->
+            copy(
+                accountSwitch = accountSwitch.copy(
+                    switchActions = accountSwitch.switchActions.insertInto(ref, action)
+                )
+            )
+        else -> updateBranchActions(defaultBranchId) { it.insertInto(ref, action) }
+    }
+}
+
 fun Macro.isStuckAction(id: String): Boolean =
     stuckActions.findAction(id) != null
 

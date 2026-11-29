@@ -33,13 +33,17 @@ import com.example.data.TextAction
 import com.example.data.TrackInteractionMode
 import com.example.data.TrackObjectAction
 import com.example.data.ZoomAction
+import com.example.data.actionsForBranch
 import com.example.data.allActionsSequence
 import com.example.data.insertInto
+import com.example.data.insertIntoAnyContainer
+import com.example.data.kind
 import com.example.data.moveActionToBranch
 import com.example.data.moveAnyAction
 import com.example.data.removeAnyAction
 import com.example.data.updateAnyAction
 import com.example.data.updateBranchActions
+import com.example.data.walk
 import com.example.vision.Frame
 import com.example.vision.MatchResult
 import com.example.vision.OcrBlock
@@ -160,6 +164,25 @@ object AutomationCoordinator {
 
     private val _thermalPaused = MutableStateFlow(false)
     val thermalPaused: StateFlow<Boolean> = _thermalPaused.asStateFlow()
+
+    private var activeTestJob: Job? = null
+    private val testStopRequested = AtomicBoolean(false)
+
+    private val _isTestingAction = MutableStateFlow(false)
+    val isTestingAction: StateFlow<Boolean> = _isTestingAction.asStateFlow()
+
+    private val _lastActionTestResult = MutableStateFlow<ActionTestResult?>(null)
+    val lastActionTestResult: StateFlow<ActionTestResult?> = _lastActionTestResult.asStateFlow()
+
+    fun clearLastActionTestResult() {
+        _lastActionTestResult.value = null
+    }
+
+    fun cancelActionTest() {
+        testStopRequested.set(true)
+        activeTestJob?.cancel()
+        activeTestJob = null
+    }
 
     fun toggleAfkBlackScreen(): Boolean {
         val next = !_afkBlackScreenActive.value
@@ -693,7 +716,7 @@ object AutomationCoordinator {
             val base = ResolutionScaler.ensureAuthoringResolution(macro, sw, sh)
             val t = ResolutionScaler.forMacro(base, sw, sh)
             val storedAction = unscaleActionForStorage(t, action)
-            base.updateBranchActions(branchId) { list -> list.insertInto(ref, storedAction) }
+            base.insertIntoAnyContainer(ref, storedAction, branchId)
         }
     }
 
@@ -905,6 +928,204 @@ object AutomationCoordinator {
             return false
         }
         return check(macro)
+    }
+
+    fun actionNeedsScreenCapture(macro: Macro, action: Action, dryRun: Boolean = false): Boolean {
+        val localStore = store
+        val visitedActions = HashSet<String>()
+        val hasBannedGuard = macro.bannedGuardEnabled && macro.bannedImages.any { it.isNotBlank() }
+
+        fun checkAction(a: Action, isDry: Boolean): Boolean {
+            if (!visitedActions.add("${a.id}:$isDry")) return false
+            return when (a) {
+                is ImageAction, is TrackObjectAction, is TextAction, is ColorAction -> true
+                is com.example.data.BranchRouterAction ->
+                    a.rules.any { it.conditionType != com.example.data.BranchConditionType.VARIABLE } ||
+                        (hasBannedGuard && a.rules.any { it.clickOnFound })
+                is ClickAction, is LongPressAction -> hasBannedGuard
+                is com.example.data.VariableAction ->
+                    a.operation == com.example.data.VariableOperation.READ_OCR_NUMBER
+                is com.example.data.NotifyAction -> a.includeScreenshot
+                is com.example.data.SelectAccountAction -> {
+                    val eff = a.methodOverride ?: macro.accountSwitch.method
+                    val usesOcr = eff != com.example.data.AccountSwitchMethod.CLONE_APP &&
+                        eff != com.example.data.AccountSwitchMethod.PRISM_ROOT
+                    usesOcr || (!isDry && (a.thenActions.any { checkAction(it, false) } || a.elseActions.any { checkAction(it, false) }))
+                }
+                is com.example.data.SwitchAccountAction -> {
+                    if (isDry) return false
+                    val isNoOcr = macro.accountSwitch.method == com.example.data.AccountSwitchMethod.CLONE_APP ||
+                        macro.accountSwitch.method == com.example.data.AccountSwitchMethod.PRISM_ROOT
+                    !isNoOcr || macro.accountSwitch.switchActions.walk().any { checkAction(it, false) }
+                }
+                is com.example.data.CheckVariableAction ->
+                    !isDry && (a.thenActions.any { checkAction(it, false) } || a.elseActions.any { checkAction(it, false) })
+                is com.example.data.LoopAction ->
+                    a.actions.any { checkAction(it, isDry) }
+                is com.example.data.GoToBranchAction ->
+                    !isDry && macro.actionsForBranch(a.targetBranchId).any { checkAction(it, false) }
+                is RunMacroAction -> {
+                    if (isDry || a.targetMacroId.isBlank()) return false
+                    val linked = localStore?.getMacroById(a.targetMacroId) ?: return false
+                    macroNeedsScreenCapture(linked)
+                }
+                else -> false
+            }
+        }
+        return checkAction(action, dryRun)
+    }
+
+    fun actionNeedsAccessibility(macro: Macro, action: Action, dryRun: Boolean = false): Boolean {
+        val visited = HashSet<String>()
+        fun check(a: Action, isDry: Boolean): Boolean {
+            if (!visited.add("${a.id}:$isDry")) return false
+            return when (a) {
+                is ClickAction, is LongPressAction, is SwipeAction -> !isDry
+                is ZoomAction, is RecordAction, is com.example.data.ExitAppAction -> true
+                is TrackObjectAction -> !isDry
+                is ImageAction -> !isDry && (a.clickOnFound || a.thenActions.any { check(it, false) } || a.elseActions.any { check(it, false) })
+                is TextAction -> !isDry && (a.clickOnFound || a.thenActions.any { check(it, false) } || a.elseActions.any { check(it, false) })
+                is ColorAction -> !isDry && (a.clickOnFound || a.thenActions.any { check(it, false) } || a.elseActions.any { check(it, false) })
+                is com.example.data.BranchRouterAction ->
+                    !isDry && a.rules.any {
+                        it.clickOnFound || it.outcome == com.example.data.BranchOutcomeAction.CALL_BRANCH_RETURN
+                    }
+                is com.example.data.CheckVariableAction ->
+                    !isDry && (a.thenActions.any { check(it, false) } || a.elseActions.any { check(it, false) })
+                is com.example.data.LoopAction ->
+                    a.actions.any { check(it, isDry) }
+                is com.example.data.SelectAccountAction -> {
+                    if (isDry) return false
+                    val eff = a.methodOverride ?: macro.accountSwitch.method
+                    val usesOcr = eff != com.example.data.AccountSwitchMethod.CLONE_APP &&
+                        eff != com.example.data.AccountSwitchMethod.PRISM_ROOT
+                    usesOcr || a.thenActions.any { check(it, false) } || a.elseActions.any { check(it, false) }
+                }
+                is com.example.data.SwitchAccountAction ->
+                    !isDry && macro.accountSwitch.switchActions.any { check(it, false) }
+                is com.example.data.GoToBranchAction ->
+                    !isDry && macro.actionsForBranch(a.targetBranchId).any { check(it, false) }
+                is RunMacroAction -> !isDry
+                else -> false
+            }
+        }
+        return check(action, dryRun)
+    }
+
+    /**
+     * Runs or dry-runs a single [action] from the Floating Overlay Action Tester using the exact
+     * same Android runtime, resolution scaling, Humanizer, OCR, Vision, and PRISM Root logic as
+     * full macro execution. Automatically enables Visual Debug for the duration of the test.
+     */
+    suspend fun testSingleActionFromOverlay(
+        action: Action,
+        screenWidth: Int = ScreenCaptureService.captureWidth,
+        screenHeight: Int = ScreenCaptureService.captureHeight,
+        dryRun: Boolean = false
+    ): ActionTestResult {
+        val kindLabel = action.kind.label
+        if (_engineState.value == EngineState.RUNNING || _engineState.value == EngineState.PAUSED) {
+            return ActionTestResult(
+                actionId = action.id,
+                actionKindLabel = kindLabel,
+                dryRun = dryRun,
+                success = false,
+                headline = "Hentikan macro yang sedang berjalan terlebih dahulu."
+            ).also { _lastActionTestResult.value = it }
+        }
+        if (_isTestingAction.value) {
+            return ActionTestResult(
+                actionId = action.id,
+                actionKindLabel = kindLabel,
+                dryRun = dryRun,
+                success = false,
+                headline = "Pengujian aksi lain masih berjalan."
+            )
+        }
+        val macro = _activeMacro.value
+        if (actionNeedsAccessibility(macro, action, dryRun) && !MacroAccessibilityService.isConnected.value) {
+            return ActionTestResult(
+                actionId = action.id,
+                actionKindLabel = kindLabel,
+                dryRun = dryRun,
+                success = false,
+                headline = "Layanan Aksesibilitas belum aktif. Aktifkan dulu untuk menguji aksi ini."
+            ).also { _lastActionTestResult.value = it }
+        }
+        val needsCapture = actionNeedsScreenCapture(macro, action, dryRun)
+        if (needsCapture && !ScreenCaptureService.isCapturing.value) {
+            return ActionTestResult(
+                actionId = action.id,
+                actionKindLabel = kindLabel,
+                dryRun = dryRun,
+                success = false,
+                headline = "Tangkap Layar belum aktif — aktifkan izin layar untuk pengujian visual/OCR."
+            ).also { _lastActionTestResult.value = it }
+        }
+
+        _isTestingAction.value = true
+        testStopRequested.set(false)
+        val prevVisualDebug = _visualDebugEnabled.value
+        val prevHighFreq = ScreenCaptureService.highFrequencyCapture
+        _visualDebugEnabled.value = true
+        if (needsCapture) {
+            ScreenCaptureService.highFrequencyCapture = true
+        }
+
+        val startedAt = System.currentTimeMillis()
+        val result = try {
+            withContext(Dispatchers.Default) {
+                activeTestJob = coroutineContext[Job]
+                val runtime = buildMacroRuntime(
+                    macro = macro,
+                    localStore = store,
+                    fallbackWidth = screenWidth,
+                    fallbackHeight = screenHeight,
+                    isStoppedCheck = { testStopRequested.get() || !isActive },
+                    waitIfPausedFn = {},
+                    sleepFn = { ms -> cooperativeTestDelay(ms) },
+                    isVisualDebugForced = true,
+                    onVariablesChangedFn = { vars -> _liveVariables.value = vars },
+                    onMatchFoundFn = { match, label -> flashMatchHighlight(match, label) }
+                )
+                MacroRunner(runtime).testSingleAction(
+                    macro = macro,
+                    action = action,
+                    dryRun = dryRun,
+                    initialVariables = _liveVariables.value
+                )
+            }
+        } catch (_: CancellationException) {
+            ActionTestResult(
+                actionId = action.id,
+                actionKindLabel = kindLabel,
+                dryRun = dryRun,
+                success = false,
+                headline = "Pengujian dibatalkan.",
+                elapsedMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(0L),
+                cancelled = true
+            )
+        } catch (t: Throwable) {
+            val msg = t.message ?: t::class.java.simpleName
+            ExecutionLogBus.error("Uji aksi gagal: $msg")
+            ActionTestResult(
+                actionId = action.id,
+                actionKindLabel = kindLabel,
+                dryRun = dryRun,
+                success = false,
+                headline = "Error saat menguji: $msg",
+                elapsedMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(0L)
+            )
+        } finally {
+            ScreenCaptureService.trackingCaptureMode = false
+            ScreenCaptureService.highFrequencyCapture = prevHighFreq
+            _visualDebugEnabled.value = prevVisualDebug
+            activeTestJob = null
+            testStopRequested.set(false)
+            _isTestingAction.value = false
+        }
+        _lastActionTestResult.value = result
+        return result
     }
 
     fun togglePlayPause(screenWidth: Int, screenHeight: Int) {
@@ -1124,228 +1345,27 @@ object AutomationCoordinator {
                     }
                 }
             }
-            val runtime = object : MacroRuntime {
-                override val screenWidth: Int get() = liveScreenSize(screenWidth, screenHeight).first
-                override val screenHeight: Int get() = liveScreenSize(screenWidth, screenHeight).second
-                override fun isStopped(): Boolean = stopRequested.get() || !isActive
-                override suspend fun waitIfPaused() = this@AutomationCoordinator.waitIfPaused()
-                override suspend fun sleep(ms: Long) = cooperativeDelay(ms)
-                override suspend fun click(x: Int, y: Int, durationMs: Long): Boolean =
-                    MacroAccessibilityService.dispatchClick(x.toFloat(), y.toFloat(), durationMs)
-
-                override suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): Boolean =
-                    MacroAccessibilityService.dispatchSwipe(x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(), durationMs)
-
-                override suspend fun swipeCurved(
-                    x1: Int,
-                    y1: Int,
-                    cx: Int,
-                    cy: Int,
-                    x2: Int,
-                    y2: Int,
-                    durationMs: Long
-                ): Boolean = MacroAccessibilityService.dispatchCurvedSwipe(
-                    x1.toFloat(), y1.toFloat(), cx.toFloat(), cy.toFloat(), x2.toFloat(), y2.toFloat(), durationMs
-                )
-
-                override suspend fun zoom(cx: Int, cy: Int, zoomIn: Boolean, distancePx: Int, durationMs: Long): Boolean =
-                    MacroAccessibilityService.dispatchZoom(cx.toFloat(), cy.toFloat(), zoomIn, distancePx, durationMs)
-
-                override suspend fun playRecordedGesture(gesture: RecordedGesture, speed: Float): Boolean =
-                    MacroAccessibilityService.dispatchRecordedGesture(gesture, speed)
-
-                override suspend fun exitApp(
-                    mode: ExitAppMode,
-                    packageName: String,
-                    recentsSwipeDirection: RecentsSwipeDirection,
-                    forceStopBackground: Boolean
-                ): Boolean {
-                    val cleanPkg = packageName.trim()
-                    val resolvedPkg = appCtx?.let { ctx ->
-                        if (cleanPkg.isNotBlank()) PrismClonerBridge.resolveUnderlyingTargetPackage(ctx, cleanPkg) else ""
-                    }.orEmpty().ifBlank { cleanPkg }
-                    val effectivePkg = resolvedPkg.ifBlank { MacroAccessibilityService.lastForegroundPackage }
-                    val resolvedAppLabel = if (effectivePkg.isNotBlank()) {
-                        runCatching {
-                            val pm = appCtx?.packageManager
-                            val ai = pm?.getApplicationInfo(effectivePkg, 0)
-                            if (ai != null) pm.getApplicationLabel(ai).toString() else ""
-                        }.getOrDefault("")
-                    } else ""
-
-                    val ok = when (mode) {
-                        ExitAppMode.HOME_ONLY -> {
-                            val h = MacroAccessibilityService.dispatchGlobalHome()
-                            cooperativeDelay(350L)
-                            h
-                        }
-                        ExitAppMode.BACK_THEN_HOME -> {
-                            MacroAccessibilityService.dispatchGlobalBack()
-                            cooperativeDelay(250L)
-                            MacroAccessibilityService.dispatchGlobalBack()
-                            cooperativeDelay(250L)
-                            val h = MacroAccessibilityService.dispatchGlobalHome()
-                            cooperativeDelay(350L)
-                            h
-                        }
-                        ExitAppMode.FORCE_STOP_APP -> {
-                            val stopped = if (effectivePkg.isNotBlank()) {
-                                MacroAccessibilityService.forceStopPackageViaSettings(effectivePkg)
-                            } else {
-                                ExecutionLogBus.warn("Paksa Berhenti: belum ada aplikasi target terdeteksi — kembali ke Home.")
-                                false
-                            }
-                            cooperativeDelay(250L)
-                            val h = MacroAccessibilityService.dispatchGlobalHome()
-                            cooperativeDelay(350L)
-                            stopped || h
-                        }
-                        ExitAppMode.CLOSE_RECENT_AND_HOME -> {
-                            val (beforeRot, beforeW, beforeH) = readLiveDisplayState(screenWidth, screenHeight)
-                            val openedRecents = MacroAccessibilityService.dispatchGlobalRecents()
-                            if (openedRecents) {
-                                cooperativeDelay(900L)
-                                val dismissedByNode = if (resolvedAppLabel.isNotBlank()) {
-                                    MacroAccessibilityService.tryDismissRecentCard(resolvedAppLabel)
-                                } else false
-                                if (dismissedByNode) {
-                                    ExecutionLogBus.action("Tutup Recent langsung via kartu '$resolvedAppLabel'.")
-                                } else {
-                                    val (afterRot, afterW, afterH) = readLiveDisplayState(screenWidth, screenHeight)
-                                    val swipe = RecentsDismissGeometry.computeSwipe(
-                                        beforeRotation = beforeRot,
-                                        beforeWidth = beforeW,
-                                        beforeHeight = beforeH,
-                                        afterRotation = afterRot,
-                                        afterWidth = afterW,
-                                        afterHeight = afterH,
-                                        sdkInt = Build.VERSION.SDK_INT,
-                                        direction = recentsSwipeDirection
-                                    )
-                                    ExecutionLogBus.action(
-                                        "Tutup Recent (${swipe.description}, rot ${RecentsDismissGeometry.rotationDegrees(beforeRot)}°→${RecentsDismissGeometry.rotationDegrees(afterRot)}°, ${afterW}×${afterH}) fling (${swipe.x1.toInt()},${swipe.y1.toInt()})→(${swipe.x2.toInt()},${swipe.y2.toInt()})"
-                                    )
-                                    // Fast 145ms fling across 66% of screen crosses Android's fling-to-dismiss velocity threshold
-                                    MacroAccessibilityService.dispatchSwipe(swipe.x1, swipe.y1, swipe.x2, swipe.y2, 145L)
-                                }
-                                cooperativeDelay(500L)
-                            }
-                            if (forceStopBackground && effectivePkg.isNotBlank()) {
-                                MacroAccessibilityService.forceStopPackageViaSettings(effectivePkg)
-                                cooperativeDelay(220L)
-                            }
-                            val h = MacroAccessibilityService.dispatchGlobalHome()
-                            cooperativeDelay(350L)
-                            openedRecents || h
-                        }
-                    }
-                    if (effectivePkg.isNotBlank()) {
-                        runCatching {
-                            val am = appCtx?.getSystemService(ActivityManager::class.java)
-                            @Suppress("DEPRECATION")
-                            am?.killBackgroundProcesses(effectivePkg)
-                        }
-                    }
-                    return ok
-                }
-
-                override suspend fun launchApp(packageName: String, freshStart: Boolean): Boolean {
-                    val ctx = appCtx ?: return false
-                    return PrismClonerBridge.launchPackageRobust(
-                        context = ctx,
-                        packageName = packageName,
-                        freshStart = freshStart,
-                        launchActivity = { intent -> MacroAccessibilityService.launchActivityIntent(intent) },
-                        logInfo = { ExecutionLogBus.action(it) },
-                        logWarn = { ExecutionLogBus.warn(it) },
-                        logError = { ExecutionLogBus.error(it) }
-                    )
-                }
-
-                override fun isPrismRootPackage(packageName: String): Boolean {
-                    val ctx = appCtx ?: return PrismProtocol.isPrismStubPackageName(packageName)
-                    return PrismClonerBridge.isRootDelegationPackage(ctx, packageName)
-                }
-
-                override suspend fun switchPrismAccount(request: PrismSwitchRequest): Boolean {
-                    val ctx = appCtx ?: return false
-                    return PrismClonerBridge.triggerPrismSwitch(
-                        context = ctx,
-                        request = request,
-                        launchActivity = { intent -> MacroAccessibilityService.launchActivityIntent(intent) },
-                        logInfo = { ExecutionLogBus.action(it) },
-                        logWarn = { ExecutionLogBus.warn(it) },
-                        logError = { ExecutionLogBus.error(it) }
-                    )
-                }
-
-                override fun setTrackingBoost(enabled: Boolean) {
-                    ScreenCaptureService.trackingCaptureMode = enabled
-                }
-
-                override fun captureFrame(): Frame? = ScreenCaptureService.captureFrame()
-                override fun samplePixelArgb(x: Int, y: Int): Int? = ScreenCaptureService.samplePixelArgb(x, y)
-                override suspend fun recognizeText(region: Region?): List<OcrBlock> =
-                    recognizeText(region, enhanced = false)
-
-                override suspend fun recognizeText(region: Region?, enhanced: Boolean): List<OcrBlock> {
-                    val bmp = ScreenCaptureService.captureBitmapCopy() ?: return emptyList()
-                    return try {
-                        val liveW = screenWidth.coerceAtLeast(1)
-                        val liveH = screenHeight.coerceAtLeast(1)
-                        val needsAlign = region != null && (bmp.width != liveW || bmp.height != liveH)
-                        val bmpRegion = if (region != null && needsAlign) {
-                            val sx = bmp.width.toDouble() / liveW.toDouble()
-                            val sy = bmp.height.toDouble() / liveH.toDouble()
-                            Region(
-                                left = (region.left * sx).toInt().coerceIn(0, (bmp.width - 1).coerceAtLeast(0)),
-                                top = (region.top * sy).toInt().coerceIn(0, (bmp.height - 1).coerceAtLeast(0)),
-                                right = (region.right * sx).toInt().coerceIn(1, bmp.width),
-                                bottom = (region.bottom * sy).toInt().coerceIn(1, bmp.height)
-                            )
-                        } else {
-                            region
-                        }
-                        val rawBlocks = ScreenTextRecognizer.recognize(bmp, bmpRegion, enhanced = enhanced)
-                        if (needsAlign && rawBlocks.isNotEmpty()) {
-                            val invX = liveW.toDouble() / bmp.width.coerceAtLeast(1).toDouble()
-                            val invY = liveH.toDouble() / bmp.height.coerceAtLeast(1).toDouble()
-                            rawBlocks.map { b ->
-                                OcrBlock(
-                                    text = b.text,
-                                    left = (b.left * invX).toInt(),
-                                    top = (b.top * invY).toInt(),
-                                    right = (b.right * invX).toInt(),
-                                    bottom = (b.bottom * invY).toInt()
-                                )
-                            }
-                        } else {
-                            rawBlocks
-                        }
-                    } finally {
-                        bmp.recycle()
-                    }
-                }
-                override fun loadTemplate(name: String): PreparedTemplate? = localStore?.loadTemplate(name)
-                override fun loadMacro(id: String): Macro? = localStore?.getMacroById(id)
-                override fun loadMacroSet(id: String): com.example.data.MacroSet? = localStore?.getMacroSetById(id)
-                override fun onActiveMacroSwitched(target: Macro) {
+            val runtime = buildMacroRuntime(
+                macro = macro,
+                localStore = localStore,
+                fallbackWidth = screenWidth,
+                fallbackHeight = screenHeight,
+                isStoppedCheck = { stopRequested.get() || !isActive },
+                waitIfPausedFn = { this@AutomationCoordinator.waitIfPaused() },
+                sleepFn = { ms -> cooperativeDelay(ms) },
+                isVisualDebugForced = false,
+                onActiveMacroSwitchedFn = { target ->
                     selectMacro(target)
                     _currentLoop.value = 0
-                }
-                override fun onActiveAccountChanged(accountIndex: Int, totalEnabled: Int, account: com.example.data.AccountProfile?) {
+                },
+                onActiveAccountChangedFn = { accountIndex, totalEnabled, account ->
                     _activeAccountLabel.value = if (account != null && totalEnabled > 0) {
                         "👤 $accountIndex/$totalEnabled • ${account.label.ifBlank { "Akun $accountIndex" }}"
                     } else ""
-                }
-                override fun onAccountStateUpdated(
-                    macroId: String,
-                    lastAccountId: String,
-                    completedAccountId: String,
-                    lastUsedAtMs: Long
-                ) {
-                    val s = localStore ?: return
-                    val cur = s.getMacroById(macroId) ?: return
+                },
+                onAccountStateUpdatedFn = { macroId, lastAccountId, completedAccountId, lastUsedAtMs ->
+                    val s = localStore ?: return@buildMacroRuntime
+                    val cur = s.getMacroById(macroId) ?: return@buildMacroRuntime
                     val nextAccounts = if (completedAccountId.isNotBlank()) {
                         cur.accountSwitch.accounts.map { acc ->
                             if (acc.id == completedAccountId) acc.copy(lastUsedAt = lastUsedAtMs) else acc
@@ -1361,23 +1381,19 @@ object AutomationCoordinator {
                     if (_activeMacro.value.id == updated.id) {
                         _activeMacro.value = updated
                     }
-                }
-                override fun consumeManualSkipAccountRequest(): Boolean = skipAccountRequested.getAndSet(false)
-                override fun isVisualDebugEnabled(): Boolean = _visualDebugEnabled.value
-                override fun onVisualDebug(event: VisualDebugEvent) {
-                    _debugEvents.tryEmit(event)
-                }
-                override fun onVariablesChanged(variables: Map<String, Double>) {
+                },
+                consumeManualSkipFn = { skipAccountRequested.getAndSet(false) },
+                onVariablesChangedFn = { variables ->
                     lastVarsRef.set(variables)
                     _liveVariables.value = variables
-                }
-                override fun onHumanBreakChanged(remainingSec: Int) {
+                },
+                onHumanBreakChangedFn = { remainingSec ->
                     _humanBreakRemainingSec.value = remainingSec.coerceAtLeast(0)
-                }
-                override fun onWatchdogTriggered(modeLabel: String) {
+                },
+                onWatchdogTriggeredFn = { modeLabel ->
                     val count = watchdogCount.incrementAndGet()
                     publishLiveStats()
-                    val cfg = localStore?.notificationConfig?.value ?: return
+                    val cfg = localStore?.notificationConfig?.value ?: return@buildMacroRuntime
                     if (cfg.notifyOnWatchdog && cfg.hasAnyRemoteConfigured()) {
                         PhoneAlarmAndNotifyManager.dispatchAsync(
                             context = appCtx,
@@ -1391,15 +1407,15 @@ object AutomationCoordinator {
                             captureJpeg = { ScreenCaptureService.captureScaledJpeg() }
                         )
                     }
-                }
-                override fun onBannedBlocked(imageName: String) {
+                },
+                onBannedBlockedFn = {
                     bannedCount.incrementAndGet()
                     publishLiveStats()
-                }
-                override fun onAccountSwitched(accountLabel: String) {
+                },
+                onAccountSwitchedFn = { accountLabel ->
                     val count = accountSwitchCount.incrementAndGet()
                     publishLiveStats()
-                    val cfg = localStore?.notificationConfig?.value ?: return
+                    val cfg = localStore?.notificationConfig?.value ?: return@buildMacroRuntime
                     if (cfg.notifyOnAccountSwitch && cfg.hasAnyRemoteConfigured()) {
                         PhoneAlarmAndNotifyManager.dispatchAsync(
                             context = appCtx,
@@ -1412,63 +1428,34 @@ object AutomationCoordinator {
                             triggerPhoneAlarm = false
                         )
                     }
-                }
-                override fun onHumanBreakStarted(durationSec: Int) {
+                },
+                onHumanBreakStartedFn = {
                     humanBreakCount.incrementAndGet()
                     publishLiveStats()
-                }
-                override suspend fun sendNotification(
-                    title: String,
-                    message: String,
-                    level: com.example.data.NotifyLevel,
-                    sendRemote: Boolean,
-                    includeScreenshot: Boolean,
-                    triggerPhoneAlarm: Boolean
-                ) {
-                    val cfg = localStore?.notificationConfig?.value ?: com.example.data.NotificationConfig()
-                    PhoneAlarmAndNotifyManager.dispatchAsync(
-                        context = appCtx,
-                        config = cfg,
-                        title = title,
-                        message = message,
-                        level = level,
-                        sendRemote = sendRemote,
-                        includeScreenshot = includeScreenshot,
-                        triggerPhoneAlarm = triggerPhoneAlarm,
-                        captureJpeg = { ScreenCaptureService.captureScaledJpeg() }
-                    )
-                }
-                override fun onMatchFound(match: MatchResult, label: String) {
+                },
+                onMatchFoundFn = { match, label ->
                     if (!_visualDebugEnabled.value && localStore?.settings?.value?.showDebugMatchBox != false) {
                         flashMatchHighlight(match, label)
                     }
-                }
-                override fun onLoopChanged(loop: Int) {
+                },
+                onLoopChangedFn = { loop ->
                     _currentLoop.value = loop
                     publishLiveStats()
-                }
-                override fun onActionExecuted() {
+                },
+                onActionExecutedFn = {
                     _actionsExecuted.value = counter.incrementAndGet()
                     publishLiveStats()
-                }
-                override fun resolveRemoteActionControl(
-                    macro: Macro,
-                    actionId: String
-                ): com.example.data.ActionRemoteControl? =
-                    localStore?.getMacroById(macro.id)?.actionRemoteControls?.get(actionId)
-                        ?: macro.actionRemoteControls[actionId]
-                override fun onOneShotRemoteActionConsumed(macroId: String, actionId: String) {
-                    val s = localStore ?: return
-                    val cur = s.getMacroById(macroId) ?: return
+                },
+                onOneShotConsumedFn = { macroId, actionId ->
+                    val s = localStore ?: return@buildMacroRuntime
+                    val cur = s.getMacroById(macroId) ?: return@buildMacroRuntime
                     val updated = MacroSecurity.setRemoteActionActive(cur, actionId, false)
                     if (updated !== cur) {
                         s.saveMacro(updated)
                         if (_activeMacro.value.id == updated.id) _activeMacro.value = updated
                     }
                 }
-                override fun log(level: LogLevel, message: String) = ExecutionLogBus.log(level, message)
-                override fun nowMs(): Long = localStore?.effectiveNowMs() ?: System.currentTimeMillis()
-            }
+            )
 
             var endReason = "Selesai"
             var errorDetail = ""
@@ -1808,6 +1795,7 @@ object AutomationCoordinator {
     }
 
     fun stop() {
+        cancelActionTest()
         stopRequested.set(true)
         pausedFlag.set(false)
         skipAccountRequested.set(false)
@@ -1840,5 +1828,307 @@ object AutomationCoordinator {
             delay(chunk)
             remaining -= chunk
         }
+    }
+
+    private suspend fun cooperativeTestDelay(totalMs: Long) {
+        var remaining = totalMs
+        while (remaining > 0L && !testStopRequested.get()) {
+            val chunk = minOf(remaining, 40L)
+            delay(chunk)
+            remaining -= chunk
+        }
+    }
+
+    @Suppress("LongParameterList")
+    private fun buildMacroRuntime(
+        macro: Macro,
+        localStore: LocalStore?,
+        fallbackWidth: Int,
+        fallbackHeight: Int,
+        isStoppedCheck: () -> Boolean,
+        waitIfPausedFn: suspend () -> Unit,
+        sleepFn: suspend (Long) -> Unit,
+        isVisualDebugForced: Boolean,
+        onActiveMacroSwitchedFn: (Macro) -> Unit = {},
+        onActiveAccountChangedFn: (Int, Int, com.example.data.AccountProfile?) -> Unit = { _, _, _ -> },
+        onAccountStateUpdatedFn: (String, String, String, Long) -> Unit = { _, _, _, _ -> },
+        consumeManualSkipFn: () -> Boolean = { false },
+        onVariablesChangedFn: (Map<String, Double>) -> Unit = {},
+        onHumanBreakChangedFn: (Int) -> Unit = {},
+        onWatchdogTriggeredFn: (String) -> Unit = {},
+        onBannedBlockedFn: (String) -> Unit = {},
+        onAccountSwitchedFn: (String) -> Unit = {},
+        onHumanBreakStartedFn: (Int) -> Unit = {},
+        onMatchFoundFn: (MatchResult, String) -> Unit = { _, _ -> },
+        onLoopChangedFn: (Int) -> Unit = {},
+        onActionExecutedFn: () -> Unit = {},
+        onOneShotConsumedFn: (String, String) -> Unit = { _, _ -> }
+    ): MacroRuntime = object : MacroRuntime {
+        override val screenWidth: Int get() = liveScreenSize(fallbackWidth, fallbackHeight).first
+        override val screenHeight: Int get() = liveScreenSize(fallbackWidth, fallbackHeight).second
+        override fun isStopped(): Boolean = isStoppedCheck()
+        override suspend fun waitIfPaused() = waitIfPausedFn()
+        override suspend fun sleep(ms: Long) = sleepFn(ms)
+        override suspend fun click(x: Int, y: Int, durationMs: Long): Boolean =
+            MacroAccessibilityService.dispatchClick(x.toFloat(), y.toFloat(), durationMs)
+
+        override suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): Boolean =
+            MacroAccessibilityService.dispatchSwipe(x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(), durationMs)
+
+        override suspend fun swipeCurved(
+            x1: Int,
+            y1: Int,
+            cx: Int,
+            cy: Int,
+            x2: Int,
+            y2: Int,
+            durationMs: Long
+        ): Boolean = MacroAccessibilityService.dispatchCurvedSwipe(
+            x1.toFloat(), y1.toFloat(), cx.toFloat(), cy.toFloat(), x2.toFloat(), y2.toFloat(), durationMs
+        )
+
+        override suspend fun zoom(cx: Int, cy: Int, zoomIn: Boolean, distancePx: Int, durationMs: Long): Boolean =
+            MacroAccessibilityService.dispatchZoom(cx.toFloat(), cy.toFloat(), zoomIn, distancePx, durationMs)
+
+        override suspend fun playRecordedGesture(gesture: RecordedGesture, speed: Float): Boolean =
+            MacroAccessibilityService.dispatchRecordedGesture(gesture, speed)
+
+        override suspend fun exitApp(
+            mode: ExitAppMode,
+            packageName: String,
+            recentsSwipeDirection: RecentsSwipeDirection,
+            forceStopBackground: Boolean
+        ): Boolean {
+            val cleanPkg = packageName.trim()
+            val resolvedPkg = appCtx?.let { ctx ->
+                if (cleanPkg.isNotBlank()) PrismClonerBridge.resolveUnderlyingTargetPackage(ctx, cleanPkg) else ""
+            }.orEmpty().ifBlank { cleanPkg }
+            val effectivePkg = resolvedPkg.ifBlank { MacroAccessibilityService.lastForegroundPackage }
+            val resolvedAppLabel = if (effectivePkg.isNotBlank()) {
+                runCatching {
+                    val pm = appCtx?.packageManager
+                    val ai = pm?.getApplicationInfo(effectivePkg, 0)
+                    if (ai != null) pm.getApplicationLabel(ai).toString() else ""
+                }.getOrDefault("")
+            } else ""
+
+            val ok = when (mode) {
+                ExitAppMode.HOME_ONLY -> {
+                    val h = MacroAccessibilityService.dispatchGlobalHome()
+                    sleepFn(350L)
+                    h
+                }
+                ExitAppMode.BACK_THEN_HOME -> {
+                    MacroAccessibilityService.dispatchGlobalBack()
+                    sleepFn(250L)
+                    MacroAccessibilityService.dispatchGlobalBack()
+                    sleepFn(250L)
+                    val h = MacroAccessibilityService.dispatchGlobalHome()
+                    sleepFn(350L)
+                    h
+                }
+                ExitAppMode.FORCE_STOP_APP -> {
+                    val stopped = if (effectivePkg.isNotBlank()) {
+                        MacroAccessibilityService.forceStopPackageViaSettings(effectivePkg)
+                    } else {
+                        ExecutionLogBus.warn("Paksa Berhenti: belum ada aplikasi target terdeteksi — kembali ke Home.")
+                        false
+                    }
+                    sleepFn(250L)
+                    val h = MacroAccessibilityService.dispatchGlobalHome()
+                    sleepFn(350L)
+                    stopped || h
+                }
+                ExitAppMode.CLOSE_RECENT_AND_HOME -> {
+                    val (beforeRot, beforeW, beforeH) = readLiveDisplayState(fallbackWidth, fallbackHeight)
+                    val openedRecents = MacroAccessibilityService.dispatchGlobalRecents()
+                    if (openedRecents) {
+                        sleepFn(900L)
+                        val dismissedByNode = if (resolvedAppLabel.isNotBlank()) {
+                            MacroAccessibilityService.tryDismissRecentCard(resolvedAppLabel)
+                        } else false
+                        if (dismissedByNode) {
+                            ExecutionLogBus.action("Tutup Recent langsung via kartu '$resolvedAppLabel'.")
+                        } else {
+                            val (afterRot, afterW, afterH) = readLiveDisplayState(fallbackWidth, fallbackHeight)
+                            val swipe = RecentsDismissGeometry.computeSwipe(
+                                beforeRotation = beforeRot,
+                                beforeWidth = beforeW,
+                                beforeHeight = beforeH,
+                                afterRotation = afterRot,
+                                afterWidth = afterW,
+                                afterHeight = afterH,
+                                sdkInt = Build.VERSION.SDK_INT,
+                                direction = recentsSwipeDirection
+                            )
+                            ExecutionLogBus.action(
+                                "Tutup Recent (${swipe.description}, rot ${RecentsDismissGeometry.rotationDegrees(beforeRot)}°→${RecentsDismissGeometry.rotationDegrees(afterRot)}°, ${afterW}×${afterH}) fling (${swipe.x1.toInt()},${swipe.y1.toInt()})→(${swipe.x2.toInt()},${swipe.y2.toInt()})"
+                            )
+                            MacroAccessibilityService.dispatchSwipe(swipe.x1, swipe.y1, swipe.x2, swipe.y2, 145L)
+                        }
+                        sleepFn(500L)
+                    }
+                    if (forceStopBackground && effectivePkg.isNotBlank()) {
+                        MacroAccessibilityService.forceStopPackageViaSettings(effectivePkg)
+                        sleepFn(220L)
+                    }
+                    val h = MacroAccessibilityService.dispatchGlobalHome()
+                    sleepFn(350L)
+                    openedRecents || h
+                }
+            }
+            if (effectivePkg.isNotBlank()) {
+                runCatching {
+                    val am = appCtx?.getSystemService(ActivityManager::class.java)
+                    @Suppress("DEPRECATION")
+                    am?.killBackgroundProcesses(effectivePkg)
+                }
+            }
+            return ok
+        }
+
+        override suspend fun launchApp(packageName: String, freshStart: Boolean): Boolean {
+            val ctx = appCtx ?: return false
+            return PrismClonerBridge.launchPackageRobust(
+                context = ctx,
+                packageName = packageName,
+                freshStart = freshStart,
+                launchActivity = { intent -> MacroAccessibilityService.launchActivityIntent(intent) },
+                logInfo = { ExecutionLogBus.action(it) },
+                logWarn = { ExecutionLogBus.warn(it) },
+                logError = { ExecutionLogBus.error(it) }
+            )
+        }
+
+        override fun isPrismRootPackage(packageName: String): Boolean {
+            val ctx = appCtx ?: return PrismProtocol.isPrismStubPackageName(packageName)
+            return PrismClonerBridge.isRootDelegationPackage(ctx, packageName)
+        }
+
+        override suspend fun switchPrismAccount(request: PrismSwitchRequest): Boolean {
+            val ctx = appCtx ?: return false
+            return PrismClonerBridge.triggerPrismSwitch(
+                context = ctx,
+                request = request,
+                launchActivity = { intent -> MacroAccessibilityService.launchActivityIntent(intent) },
+                logInfo = { ExecutionLogBus.action(it) },
+                logWarn = { ExecutionLogBus.warn(it) },
+                logError = { ExecutionLogBus.error(it) }
+            )
+        }
+
+        override fun setTrackingBoost(enabled: Boolean) {
+            ScreenCaptureService.trackingCaptureMode = enabled
+        }
+
+        override fun captureFrame(): Frame? = ScreenCaptureService.captureFrame()
+        override fun samplePixelArgb(x: Int, y: Int): Int? = ScreenCaptureService.samplePixelArgb(x, y)
+        override suspend fun recognizeText(region: Region?): List<OcrBlock> =
+            recognizeText(region, enhanced = false)
+
+        override suspend fun recognizeText(region: Region?, enhanced: Boolean): List<OcrBlock> {
+            val bmp = ScreenCaptureService.captureBitmapCopy() ?: return emptyList()
+            return try {
+                val liveW = screenWidth.coerceAtLeast(1)
+                val liveH = screenHeight.coerceAtLeast(1)
+                val needsAlign = region != null && (bmp.width != liveW || bmp.height != liveH)
+                val bmpRegion = if (region != null && needsAlign) {
+                    val sx = bmp.width.toDouble() / liveW.toDouble()
+                    val sy = bmp.height.toDouble() / liveH.toDouble()
+                    Region(
+                        left = (region.left * sx).toInt().coerceIn(0, (bmp.width - 1).coerceAtLeast(0)),
+                        top = (region.top * sy).toInt().coerceIn(0, (bmp.height - 1).coerceAtLeast(0)),
+                        right = (region.right * sx).toInt().coerceIn(1, bmp.width),
+                        bottom = (region.bottom * sy).toInt().coerceIn(1, bmp.height)
+                    )
+                } else {
+                    region
+                }
+                val rawBlocks = ScreenTextRecognizer.recognize(bmp, bmpRegion, enhanced = enhanced)
+                if (needsAlign && rawBlocks.isNotEmpty()) {
+                    val invX = liveW.toDouble() / bmp.width.coerceAtLeast(1).toDouble()
+                    val invY = liveH.toDouble() / bmp.height.coerceAtLeast(1).toDouble()
+                    rawBlocks.map { b ->
+                        OcrBlock(
+                            text = b.text,
+                            left = (b.left * invX).toInt(),
+                            top = (b.top * invY).toInt(),
+                            right = (b.right * invX).toInt(),
+                            bottom = (b.bottom * invY).toInt()
+                        )
+                    }
+                } else {
+                    rawBlocks
+                }
+            } finally {
+                bmp.recycle()
+            }
+        }
+
+        override fun loadTemplate(name: String): PreparedTemplate? = localStore?.loadTemplate(name)
+        override fun loadMacro(id: String): Macro? = localStore?.getMacroById(id)
+        override fun loadMacroSet(id: String): com.example.data.MacroSet? = localStore?.getMacroSetById(id)
+        override fun onActiveMacroSwitched(target: Macro) = onActiveMacroSwitchedFn(target)
+        override fun onActiveAccountChanged(
+            accountIndex: Int,
+            totalEnabled: Int,
+            account: com.example.data.AccountProfile?
+        ) = onActiveAccountChangedFn(accountIndex, totalEnabled, account)
+
+        override fun onAccountStateUpdated(
+            macroId: String,
+            lastAccountId: String,
+            completedAccountId: String,
+            lastUsedAtMs: Long
+        ) = onAccountStateUpdatedFn(macroId, lastAccountId, completedAccountId, lastUsedAtMs)
+
+        override fun consumeManualSkipAccountRequest(): Boolean = consumeManualSkipFn()
+        override fun isVisualDebugEnabled(): Boolean = isVisualDebugForced || _visualDebugEnabled.value
+        override fun onVisualDebug(event: VisualDebugEvent) {
+            _debugEvents.tryEmit(event)
+        }
+        override fun onVariablesChanged(variables: Map<String, Double>) = onVariablesChangedFn(variables)
+        override fun onHumanBreakChanged(remainingSec: Int) = onHumanBreakChangedFn(remainingSec)
+        override fun onWatchdogTriggered(modeLabel: String) = onWatchdogTriggeredFn(modeLabel)
+        override fun onBannedBlocked(imageName: String) = onBannedBlockedFn(imageName)
+        override fun onAccountSwitched(accountLabel: String) = onAccountSwitchedFn(accountLabel)
+        override fun onHumanBreakStarted(durationSec: Int) = onHumanBreakStartedFn(durationSec)
+        override suspend fun sendNotification(
+            title: String,
+            message: String,
+            level: com.example.data.NotifyLevel,
+            sendRemote: Boolean,
+            includeScreenshot: Boolean,
+            triggerPhoneAlarm: Boolean
+        ) {
+            val cfg = localStore?.notificationConfig?.value ?: com.example.data.NotificationConfig()
+            PhoneAlarmAndNotifyManager.dispatchAsync(
+                context = appCtx,
+                config = cfg,
+                title = title,
+                message = message,
+                level = level,
+                sendRemote = sendRemote,
+                includeScreenshot = includeScreenshot,
+                triggerPhoneAlarm = triggerPhoneAlarm,
+                captureJpeg = { ScreenCaptureService.captureScaledJpeg() }
+            )
+        }
+
+        override fun onMatchFound(match: MatchResult, label: String) = onMatchFoundFn(match, label)
+        override fun onLoopChanged(loop: Int) = onLoopChangedFn(loop)
+        override fun onActionExecuted() = onActionExecutedFn()
+        override fun resolveRemoteActionControl(
+            macro: Macro,
+            actionId: String
+        ): com.example.data.ActionRemoteControl? =
+            localStore?.getMacroById(macro.id)?.actionRemoteControls?.get(actionId)
+                ?: macro.actionRemoteControls[actionId]
+
+        override fun onOneShotRemoteActionConsumed(macroId: String, actionId: String) =
+            onOneShotConsumedFn(macroId, actionId)
+
+        override fun log(level: LogLevel, message: String) = ExecutionLogBus.log(level, message)
+        override fun nowMs(): Long = localStore?.effectiveNowMs() ?: System.currentTimeMillis()
     }
 }

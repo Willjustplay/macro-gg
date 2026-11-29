@@ -60,7 +60,10 @@ import com.example.data.Region
 import com.example.data.ResolutionScaler
 import com.example.data.actionsForBranch
 import com.example.data.branchDisplayName
+import com.example.data.findAction
 import com.example.data.kind
+import com.example.data.ownerListForAction
+import com.example.data.summary
 import com.example.vision.ColorUtil
 import com.example.vision.Frame
 import com.example.vision.MatchResult
@@ -226,6 +229,386 @@ class MacroRunner(
     private val discoveredMacroScale = HashMap<String, Double>()
     /** Fallback ONE_SHOT tracker when a test runtime does not back [MacroRuntime.loadMacro] with live storage. */
     private val fallbackConsumedOneShots = HashSet<String>()
+    /** True while executing a single-action dry-run test from the Overlay Action Tester. */
+    private var singleActionDryRun: Boolean = false
+    private var lastDryRunBranchNote: String = ""
+
+    /**
+     * Executes or validates a single [action] inside [macro] using the exact same resolution scaling,
+     * Humanizer, Vision/OCR, Banned Guard, and PRISM Root logic as a full macro run.
+     *
+     * When [dryRun] is true, detection/conditional/routing actions evaluate against the live screen
+     * and emit Visual Debug telemetry without dispatching clicks/swipes or running child branches.
+     */
+    suspend fun testSingleAction(
+        macro: Macro,
+        action: Action,
+        dryRun: Boolean = false,
+        initialVariables: Map<String, Double> = emptyMap()
+    ): ActionTestResult {
+        val capture = CapturingMacroRuntime(runtime)
+        val tester = MacroRunner(capture, random)
+        return tester.runSingleActionTestInternal(macro, action, dryRun, initialVariables, capture)
+    }
+
+    private suspend fun runSingleActionTestInternal(
+        macro: Macro,
+        action: Action,
+        dryRun: Boolean,
+        initialVariables: Map<String, Double>,
+        capture: CapturingMacroRuntime
+    ): ActionTestResult {
+        val startedAt = runtime.nowMs()
+        rootWatchdogMacro = null // Never trigger stuck watchdog during a quick single-action test
+        inStuckRecovery = false
+        inAccountSwitchFlow = false
+        lastAccountSelectFailed = false
+        pendingJump = null
+        pendingSwitchBranchId = null
+        pendingSwitchMacro = null
+        branchCallDepth = 0
+        rootLoopNumber = 1
+        sessionActionsCounter = 0
+        lastDryRunBranchNote = ""
+        sessionVariables.clear()
+        sessionVariables.putAll(initialVariables)
+        accountVariables.clear()
+        lastProgressMs = startedAt - 1L
+
+        // Pre-select an active account so SelectAccountAction / SwitchAccountAction / per-account vars work cleanly
+        val enabledAccounts = macro.accountSwitch.accounts.filter { it.enabled }
+        currentAccount = when {
+            action is SwitchAccountAction && action.specificAccountId.isNotBlank() ->
+                enabledAccounts.firstOrNull { it.id == action.specificAccountId }
+            macro.accountSwitch.lastAccountId.isNotBlank() ->
+                enabledAccounts.firstOrNull { it.id == macro.accountSwitch.lastAccountId } ?: enabledAccounts.firstOrNull()
+            else -> enabledAccounts.firstOrNull()
+        }
+        if (currentAccount == null && macro.accountSwitch.method == AccountSwitchMethod.PRISM_ROOT) {
+            currentAccount = AccountProfile(id = PRISM_VIRTUAL_NEXT_ID, label = "PRISM Next")
+        }
+
+        val kindLabel = action.kind.label
+        val modeTag = if (dryRun) "Cek Saja" else "Uji Penuh"
+        runtime.log(LogLevel.INFO, "🧪 [$modeTag] Menguji aksi '$kindLabel' (${action.summary()})...")
+
+        // Special fast-validation / safe-test handling for pure flow-control & structural actions
+        when (action) {
+            is RestartAction -> {
+                val elapsed = (runtime.nowMs() - startedAt).coerceAtLeast(0L)
+                return ActionTestResult(
+                    actionId = action.id,
+                    actionKindLabel = kindLabel,
+                    dryRun = dryRun,
+                    success = true,
+                    headline = "Valid — aksi ini akan mengulang macro dari langkah #1.",
+                    details = "Macro '${macro.name}' (${macro.actions.size} aksi utama).",
+                    elapsedMs = elapsed
+                )
+            }
+            is StopAction -> {
+                val elapsed = (runtime.nowMs() - startedAt).coerceAtLeast(0L)
+                return ActionTestResult(
+                    actionId = action.id,
+                    actionKindLabel = kindLabel,
+                    dryRun = dryRun,
+                    success = true,
+                    headline = "Valid — aksi ini akan menghentikan eksekusi macro.",
+                    elapsedMs = elapsed
+                )
+            }
+            is JumpAction -> {
+                val ownerList = macro.ownerListForAction(action.id)
+                val myIdx = ownerList.indexOfFirst { it.id == action.id || listOf(it).findAction(action.id) != null }
+                val (ok, headline) = when (action.mode) {
+                    JumpMode.SKIP_AFTER_ACTION, JumpMode.JUMP_TO_ACTION -> {
+                        val targetIdx = ownerList.indexOfFirst { it.id == action.targetActionId }
+                        if (targetIdx >= 0) {
+                            val targetAct = ownerList[targetIdx]
+                            val dest = if (action.mode == JumpMode.SKIP_AFTER_ACTION) {
+                                "melewati #${targetIdx + 1} (${targetAct.kind.label}) → lanjut #${targetIdx + 2}"
+                            } else {
+                                "langsung ke #${targetIdx + 1} (${targetAct.kind.label})"
+                            }
+                            true to "Valid — akan loncat $dest."
+                        } else {
+                            false to "Target loncat '${action.targetActionLabel.ifBlank { action.targetActionId }}' tidak ditemukan di daftar aksi."
+                        }
+                    }
+                    JumpMode.SKIP_FORWARD_STEPS -> {
+                        val destIdx = if (myIdx >= 0) myIdx + 1 + action.stepCount.coerceAtLeast(1) else action.stepCount
+                        true to "Valid — akan melewati +${action.stepCount.coerceAtLeast(1)} aksi (menuju #${destIdx + 1})."
+                    }
+                    JumpMode.JUMP_BACKWARD_STEPS -> {
+                        val destIdx = if (myIdx >= 0) (myIdx - action.stepCount.coerceAtLeast(1)).coerceAtLeast(0) else 0
+                        true to "Valid — akan kembali -${action.stepCount.coerceAtLeast(1)} aksi (menuju #${destIdx + 1})."
+                    }
+                }
+                val elapsed = (runtime.nowMs() - startedAt).coerceAtLeast(0L)
+                return ActionTestResult(
+                    actionId = action.id,
+                    actionKindLabel = kindLabel,
+                    dryRun = dryRun,
+                    success = ok,
+                    headline = headline,
+                    elapsedMs = elapsed
+                )
+            }
+            is GoToBranchAction -> {
+                val targetId = action.targetBranchId.trim()
+                val exists = targetId.isBlank() || macro.branches.any { it.id == targetId }
+                val branchName = macro.branchDisplayName(targetId)
+                val branchActions = macro.actionsForBranch(targetId)
+                if (!exists) {
+                    val elapsed = (runtime.nowMs() - startedAt).coerceAtLeast(0L)
+                    return ActionTestResult(
+                        actionId = action.id,
+                        actionKindLabel = kindLabel,
+                        dryRun = dryRun,
+                        success = false,
+                        headline = "Cabang tujuan '${action.targetBranchName.ifBlank { targetId }}' tidak ditemukan.",
+                        elapsedMs = elapsed
+                    )
+                }
+                if (dryRun || branchActions.isEmpty()) {
+                    val elapsed = (runtime.nowMs() - startedAt).coerceAtLeast(0L)
+                    return ActionTestResult(
+                        actionId = action.id,
+                        actionKindLabel = kindLabel,
+                        dryRun = dryRun,
+                        success = true,
+                        headline = "Valid — akan ${action.mode.shortLabel} ke '$branchName' (${branchActions.size} aksi).",
+                        elapsedMs = elapsed
+                    )
+                }
+                // Full test executes 1 pass of the target branch actions
+                executeList(branchActions, macro, startedAt, 60_000L, depth = 1, isBranch = true)
+                val elapsed = (runtime.nowMs() - startedAt).coerceAtLeast(0L)
+                return ActionTestResult(
+                    actionId = action.id,
+                    actionKindLabel = kindLabel,
+                    dryRun = false,
+                    success = !runtime.isStopped(),
+                    headline = if (runtime.isStopped()) "Pengujian dibatalkan." else "Cabang '$branchName' selesai diuji (${capture.executedCount} aksi).",
+                    details = capture.recentSummary(),
+                    elapsedMs = elapsed,
+                    cancelled = runtime.isStopped()
+                )
+            }
+            is FinishMacroAction -> {
+                val elapsed = (runtime.nowMs() - startedAt).coerceAtLeast(0L)
+                if (action.mode == FinishMacroMode.SWITCH_TO_SPECIFIC_ACTIVE) {
+                    val target = runtime.loadMacro(action.targetMacroId)
+                    val ok = target != null && !target.isPassive
+                    val headline = if (ok) {
+                        "Valid — akan menyelesaikan macro ini dan beralih ke '${target.name}'."
+                    } else {
+                        "Macro aktif tujuan '${action.targetMacroName.ifBlank { action.targetMacroId }}' tidak ditemukan atau berstatus Pasif."
+                    }
+                    return ActionTestResult(action.id, kindLabel, dryRun, ok, headline, elapsedMs = elapsed)
+                }
+                return ActionTestResult(
+                    actionId = action.id,
+                    actionKindLabel = kindLabel,
+                    dryRun = dryRun,
+                    success = true,
+                    headline = "Valid — ${action.mode.label}.",
+                    elapsedMs = elapsed
+                )
+            }
+            is RunMacroAction -> {
+                val target = runtime.loadMacro(action.targetMacroId)
+                if (target == null) {
+                    val elapsed = (runtime.nowMs() - startedAt).coerceAtLeast(0L)
+                    return ActionTestResult(
+                        actionId = action.id,
+                        actionKindLabel = kindLabel,
+                        dryRun = dryRun,
+                        success = false,
+                        headline = "Macro tujuan '${action.targetMacroName.ifBlank { action.targetMacroId }}' tidak ditemukan.",
+                        elapsedMs = elapsed
+                    )
+                }
+                val parentSet = if (target.setId.isNotBlank()) runtime.loadMacroSet(target.setId) else null
+                val denial = MacroSecurity.checkLinkedRun(target, startedAt, parentSet)
+                if (denial != null) {
+                    val elapsed = (runtime.nowMs() - startedAt).coerceAtLeast(0L)
+                    return ActionTestResult(
+                        actionId = action.id,
+                        actionKindLabel = kindLabel,
+                        dryRun = dryRun,
+                        success = false,
+                        headline = MacroSecurity.denialMessage(target, denial, parentSet),
+                        elapsedMs = elapsed
+                    )
+                }
+                if (dryRun) {
+                    val elapsed = (runtime.nowMs() - startedAt).coerceAtLeast(0L)
+                    return ActionTestResult(
+                        actionId = action.id,
+                        actionKindLabel = kindLabel,
+                        dryRun = true,
+                        success = true,
+                        headline = "Valid — siap memanggil '${target.name}' (${target.actions.size} aksi).",
+                        elapsedMs = elapsed
+                    )
+                }
+                runInternal(target.copy(loopCount = 1), depth = 1)
+                val elapsed = (runtime.nowMs() - startedAt).coerceAtLeast(0L)
+                return ActionTestResult(
+                    actionId = action.id,
+                    actionKindLabel = kindLabel,
+                    dryRun = false,
+                    success = !runtime.isStopped(),
+                    headline = if (runtime.isStopped()) "Pengujian dibatalkan." else "Sub-macro '${target.name}' selesai 1 siklus (${capture.executedCount} aksi).",
+                    details = capture.recentSummary(),
+                    elapsedMs = elapsed,
+                    cancelled = runtime.isStopped()
+                )
+            }
+            is SelectAccountAction -> {
+                val effMethod = action.methodOverride ?: macro.accountSwitch.method
+                if (dryRun && (effMethod == AccountSwitchMethod.CLONE_APP || effMethod == AccountSwitchMethod.PRISM_ROOT)) {
+                    val elapsed = (runtime.nowMs() - startedAt).coerceAtLeast(0L)
+                    val targetAcc = currentAccount
+                    val summary = when (effMethod) {
+                        AccountSwitchMethod.PRISM_ROOT -> {
+                            val stub = targetAcc?.packageName.orEmpty()
+                            val slot = targetAcc?.prismSlotOrder?.takeIf { it in 1..99 }
+                                ?: PrismProtocol.parseSlotNumberFromPackage(stub)
+                            val game = targetAcc?.prismTargetPackage.orEmpty().ifBlank { action.prismTargetPackage }
+                            if (action.prismUseSwitchNext || targetAcc == null || targetAcc.id == PRISM_VIRTUAL_NEXT_ID) {
+                                "Valid — siap kirim PRISM SWITCH_NEXT${if (game.isNotBlank()) " ($game)" else ""} via Broadcast Anti-BAL."
+                            } else {
+                                "Valid — siap pindah PRISM '${targetAcc.label}'${if (slot > 0) " (slot #$slot)" else ""}${if (stub.isNotBlank()) " [$stub]" else ""}."
+                            }
+                        }
+                        else -> {
+                            val pkg = targetAcc?.packageName?.trim().orEmpty()
+                            if (pkg.isBlank()) {
+                                return ActionTestResult(action.id, kindLabel, true, false, "Akun aktif belum memilih aplikasi Clone / PRISM.", elapsedMs = elapsed)
+                            }
+                            val isPrism = runtime.isPrismRootPackage(pkg)
+                            if (isPrism) {
+                                "Valid — paket '$pkg' terdeteksi sebagai PRISM Root (akan pakai Anti-BAL Broadcast tanpa Force-Stop stub)."
+                            } else {
+                                "Valid — siap membuka Clone App '${targetAcc?.appLabel?.ifBlank { pkg }}' ($pkg)."
+                            }
+                        }
+                    }
+                    return ActionTestResult(action.id, kindLabel, true, true, summary, elapsedMs = elapsed)
+                }
+            }
+            is SwitchAccountAction -> {
+                if (dryRun) {
+                    val elapsed = (runtime.nowMs() - startedAt).coerceAtLeast(0L)
+                    val total = enabledAccounts.size
+                    val headline = when {
+                        total > 0 -> "Valid — siap rotasi ke akun berikutnya ($total akun aktif, metode ${macro.accountSwitch.method.shortLabel})."
+                        macro.accountSwitch.method == AccountSwitchMethod.PRISM_ROOT ->
+                            "Valid — siap memicu PRISM SWITCH_NEXT otomatis."
+                        else ->
+                            return ActionTestResult(action.id, kindLabel, true, false, "Belum ada profil akun aktif di Tab Akun.", elapsedMs = elapsed)
+                    }
+                    return ActionTestResult(action.id, kindLabel, true, true, headline, elapsedMs = elapsed)
+                }
+            }
+            else -> Unit
+        }
+
+        // Prepare action for single-action execution (cap long timeouts during dry-run & 1 iteration for Loop dry-run)
+        val effectiveAction: Action = when {
+            dryRun && action is ImageAction -> action.copy(timeoutMs = action.timeoutMs.coerceAtMost(2500L), clickCount = 1)
+            dryRun && action is TrackObjectAction -> action.copy(
+                timeoutMs = action.timeoutMs.coerceAtMost(2500L),
+                maxTrackDurationMs = 0L,
+                interactionMode = if (action.interactionMode == TrackInteractionMode.TAP_CONTINUOUS) {
+                    TrackInteractionMode.TAP_ONCE
+                } else {
+                    action.interactionMode
+                }
+            )
+            dryRun && action is TextAction -> action.copy(timeoutMs = action.timeoutMs.coerceAtMost(2500L))
+            dryRun && action is ColorAction -> action.copy(timeoutMs = action.timeoutMs.coerceAtMost(2500L))
+            dryRun && action is BranchRouterAction -> action.copy(timeoutMs = action.timeoutMs.coerceAtMost(2500L))
+            dryRun && action is LoopAction -> action.copy(count = 1)
+            else -> action
+        }
+
+        val varBefore: Pair<String, Double>? = if (action is VariableAction && action.variableName.isNotBlank()) {
+            val k = normalizeVarName(action.variableName)
+            k to readVariable(k, action.scope)
+        } else null
+
+        singleActionDryRun = dryRun
+        try {
+            executeAction(effectiveAction, macro, startedAt, maxDurationMs = 60_000L, depth = 0)
+        } finally {
+            singleActionDryRun = false
+        }
+
+        val elapsed = (runtime.nowMs() - startedAt).coerceAtLeast(0L)
+        if (runtime.isStopped()) {
+            return ActionTestResult(
+                actionId = action.id,
+                actionKindLabel = kindLabel,
+                dryRun = dryRun,
+                success = false,
+                headline = "Pengujian dibatalkan.",
+                details = capture.recentSummary(),
+                elapsedMs = elapsed,
+                cancelled = true
+            )
+        }
+
+        val progressMade = lastProgressMs >= startedAt
+        val success = when (action) {
+            is ClickAction, is LongPressAction, is SwipeAction, is ZoomAction, is RecordAction ->
+                dryRun || capture.executedCount > 0 || progressMade
+            is LaunchAppAction, is ExitAppAction ->
+                capture.executedCount > 0 || progressMade
+            is ImageAction, is TrackObjectAction, is TextAction, is ColorAction, is BranchRouterAction, is CheckVariableAction ->
+                progressMade
+            is SelectAccountAction, is SwitchAccountAction ->
+                !lastAccountSelectFailed && (progressMade || capture.executedCount > 0)
+            is VariableAction ->
+                progressMade || !capture.hasWarnOrError()
+            is WaitAction, is LoopAction, is NotifyAction ->
+                !capture.hasError()
+            else -> !capture.hasError()
+        }
+
+        val headline = when {
+            varBefore != null && action is VariableAction -> {
+                val afterVal = readVariable(varBefore.first, action.scope)
+                if (success) {
+                    "Variabel '${varBefore.first}': ${formatPlainNumber(varBefore.second)} → ${formatPlainNumber(afterVal)}"
+                } else {
+                    capture.lastImportantMessage().ifBlank { "Gagal memperbarui variabel '${varBefore.first}'." }
+                }
+            }
+            action is ImageAction || action is TrackObjectAction || action is TextAction || action is ColorAction || action is BranchRouterAction || action is CheckVariableAction -> {
+                val base = if (success) {
+                    capture.lastImportantMessage().ifBlank { "Kondisi cocok / target ditemukan." }
+                } else {
+                    capture.lastImportantMessage().ifBlank { "Target tidak ditemukan pada layar saat ini." }
+                }
+                if (dryRun && lastDryRunBranchNote.isNotBlank()) "$base ($lastDryRunBranchNote)" else base
+            }
+            success -> capture.lastImportantMessage().ifBlank { "Aksi '$kindLabel' berhasil dijalankan." }
+            else -> capture.lastImportantMessage().ifBlank { "Aksi '$kindLabel' gagal dijalankan." }
+        }
+
+        return ActionTestResult(
+            actionId = action.id,
+            actionKindLabel = kindLabel,
+            dryRun = dryRun,
+            success = success,
+            headline = headline,
+            details = capture.recentSummary(),
+            elapsedMs = elapsed
+        )
+    }
 
     suspend fun run(macro: Macro) {
         val now = runtime.nowMs()
@@ -1629,16 +2012,29 @@ class MacroRunner(
         startedAt: Long,
         maxDurationMs: Long,
         depth: Int
-    ): FlowControl = when (outcome) {
-        BranchOutcomeAction.CONTINUE -> FlowControl.NEXT
-        BranchOutcomeAction.SWITCH_BRANCH -> {
-            pendingSwitchBranchId = targetBranchId.trim()
-            FlowControl.SWITCH_BRANCH
+    ): FlowControl {
+        if (singleActionDryRun) {
+            val bName = macro.branchDisplayName(targetBranchId)
+            lastDryRunBranchNote = when (outcome) {
+                BranchOutcomeAction.CONTINUE -> "akan lanjut"
+                BranchOutcomeAction.SWITCH_BRANCH -> "akan pindah → $bName"
+                BranchOutcomeAction.CALL_BRANCH_RETURN -> "akan singgah → $bName"
+                BranchOutcomeAction.RESTART_MACRO -> "akan ulang macro"
+                BranchOutcomeAction.STOP_MACRO -> "akan berhenti"
+            }
+            return FlowControl.NEXT
         }
-        BranchOutcomeAction.CALL_BRANCH_RETURN ->
-            executeNamedBranchCall(targetBranchId.trim(), macro, startedAt, maxDurationMs, depth)
-        BranchOutcomeAction.RESTART_MACRO -> FlowControl.RESTART_MACRO
-        BranchOutcomeAction.STOP_MACRO -> FlowControl.STOP_MACRO
+        return when (outcome) {
+            BranchOutcomeAction.CONTINUE -> FlowControl.NEXT
+            BranchOutcomeAction.SWITCH_BRANCH -> {
+                pendingSwitchBranchId = targetBranchId.trim()
+                FlowControl.SWITCH_BRANCH
+            }
+            BranchOutcomeAction.CALL_BRANCH_RETURN ->
+                executeNamedBranchCall(targetBranchId.trim(), macro, startedAt, maxDurationMs, depth)
+            BranchOutcomeAction.RESTART_MACRO -> FlowControl.RESTART_MACRO
+            BranchOutcomeAction.STOP_MACRO -> FlowControl.STOP_MACRO
+        }
     }
 
     private suspend fun executeNamedBranchCall(
@@ -2706,6 +3102,10 @@ class MacroRunner(
                 )
             )
         }
+        if (singleActionDryRun) {
+            runtime.log(LogLevel.INFO, "🧪 [Cek Saja] Titik sentuh (${click.x},${click.y}) ditandai tanpa mengetuk.")
+            return true
+        }
         val ok = runtime.click(click.x, click.y, click.durationMs)
         if (ok) sessionActionsCounter++
         return ok
@@ -2750,6 +3150,10 @@ class MacroRunner(
                     label = label
                 )
             )
+        }
+        if (singleActionDryRun) {
+            runtime.log(LogLevel.INFO, "🧪 [Cek Saja] Jalur swipe (${sw.x1},${sw.y1}) → (${sw.x2},${sw.y2}) ditandai tanpa menggeser.")
+            return true
         }
         val ok = if (sw.curved) {
             runtime.swipeCurved(sw.x1, sw.y1, sw.cx, sw.cy, sw.x2, sw.y2, sw.durationMs)
@@ -3677,6 +4081,24 @@ class MacroRunner(
         depth: Int,
         targetBranchId: String = ""
     ): FlowControl {
+        if (singleActionDryRun) {
+            val parts = ArrayList<String>(2)
+            if (branchActions.isNotEmpty()) {
+                parts += "${branchActions.size} aksi cabang"
+            }
+            when (endMode) {
+                NotFoundMode.CONTINUE -> Unit
+                NotFoundMode.SWITCH_BRANCH -> parts += "pindah → ${macro.branchDisplayName(targetBranchId)}"
+                NotFoundMode.CALL_BRANCH_RETURN -> parts += "singgah → ${macro.branchDisplayName(targetBranchId)}"
+                NotFoundMode.RESTART -> parts += "ulang macro"
+                NotFoundMode.FINISH -> parts += "selesai macro"
+                NotFoundMode.STOP -> parts += "berhenti"
+            }
+            if (parts.isNotEmpty()) {
+                lastDryRunBranchNote = "akan jalankan: ${parts.joinToString(" + ")}"
+            }
+            return FlowControl.NEXT
+        }
         val childFlow = executeList(branchActions, macro, startedAt, maxDurationMs, depth, isBranch = true)
         if (childFlow != FlowControl.NEXT) return childFlow
         return when (endMode) {
@@ -3702,6 +4124,46 @@ class MacroRunner(
         val dx = random.nextInt(-jitterPx, jitterPx + 1)
         val dy = random.nextInt(-jitterPx, jitterPx + 1)
         return (x + dx).coerceAtLeast(0) to (y + dy).coerceAtLeast(0)
+    }
+
+    private class CapturingMacroRuntime(
+        private val delegate: MacroRuntime
+    ) : MacroRuntime by delegate {
+        private val logs = ArrayList<Pair<LogLevel, String>>()
+        @Volatile
+        var executedCount: Int = 0
+            private set
+
+        override fun log(level: LogLevel, message: String) {
+            synchronized(logs) {
+                logs += level to message
+            }
+            delegate.log(level, message)
+        }
+
+        override fun onActionExecuted() {
+            executedCount++
+            delegate.onActionExecuted()
+        }
+
+        fun hasError(): Boolean = synchronized(logs) {
+            logs.any { it.first == LogLevel.ERROR }
+        }
+
+        fun hasWarnOrError(): Boolean = synchronized(logs) {
+            logs.any { it.first == LogLevel.ERROR || it.first == LogLevel.WARN }
+        }
+
+        fun lastImportantMessage(): String = synchronized(logs) {
+            val nonHeader = logs.filter { !it.second.startsWith("🧪 [") || !it.second.contains("Menguji aksi") }
+            val primary = nonHeader.lastOrNull { !it.second.startsWith("🧪 ") }
+            (primary ?: nonHeader.lastOrNull())?.second.orEmpty()
+        }
+
+        fun recentSummary(): String = synchronized(logs) {
+            val nonHeader = logs.filter { !it.second.startsWith("🧪 [") || !it.second.contains("Menguji aksi") }
+            nonHeader.takeLast(4).joinToString("\n") { it.second }
+        }
     }
 
     companion object {
