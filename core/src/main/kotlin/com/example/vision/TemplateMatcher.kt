@@ -1065,4 +1065,34 @@ object ColorUtil {
             abs(((actualArgb shr 8) and 0xFF) - ((target shr 8) and 0xFF)) <= tol &&
             abs((actualArgb and 0xFF) - (target and 0xFF)) <= tol
     }
+
+    /**
+     * Maps a physical screen pixel coordinate ([x], [y]) in `[0..screenW-1, 0..screenH-1]` to the
+     * exact corresponding bitmap/frame pixel index in `[0..bmpW-1, 0..bmpH-1]` using unbiased
+     * pixel-center projection (`floor((x + 0.5) * bmpW / screenW)`).
+     */
+    fun mapScreenPointToBitmap(
+        x: Int,
+        y: Int,
+        screenW: Int,
+        screenH: Int,
+        bmpW: Int,
+        bmpH: Int
+    ): Pair<Int, Int> {
+        val safeBmpW = bmpW.coerceAtLeast(1)
+        val safeBmpH = bmpH.coerceAtLeast(1)
+        val bx = if (screenW > 0 && screenW != safeBmpW) {
+            val clampedX = x.coerceIn(0, screenW - 1)
+            (((2L * clampedX + 1L) * safeBmpW) / (2L * screenW)).toInt()
+        } else {
+            x
+        }.coerceIn(0, safeBmpW - 1)
+        val by = if (screenH > 0 && screenH != safeBmpH) {
+            val clampedY = y.coerceIn(0, screenH - 1)
+            (((2L * clampedY + 1L) * safeBmpH) / (2L * screenH)).toInt()
+        } else {
+            y
+        }.coerceIn(0, safeBmpH - 1)
+        return bx to by
+    }
 }

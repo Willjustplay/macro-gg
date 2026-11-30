@@ -3027,15 +3027,19 @@ class MacroRunner(
                     }
                     BranchConditionType.COLOR -> {
                         if (ColorUtil.parseHex(rule.color) == null) continue
-                        val (sx, sy) = frameTransform.scalePoint(rule.x, rule.y)
-                        val sampled = if (frame != null && sx in 0 until frame.width && sy in 0 until frame.height) {
-                            frame.pixels[sy * frame.width + sx]
+                        val liveTransform = ResolutionScaler.forMacro(macro, liveW, liveH)
+                        val (liveX, liveY) = liveTransform.scalePoint(rule.x, rule.y)
+                        val sampled = if (frame != null) {
+                            val (fx, fy) = ColorUtil.mapScreenPointToBitmap(
+                                liveX, liveY, liveW, liveH, frame.width, frame.height
+                            )
+                            frame.pixels[fy * frame.width + fx]
                         } else {
-                            runtime.samplePixelArgb(sx, sy)
+                            runtime.samplePixelArgb(liveX, liveY)
                         }
                         if (sampled != null && ColorUtil.matches(sampled, rule.color, rule.tolerance)) {
                             matchedRule = rule
-                            matchedPoint = sx to sy
+                            matchedPoint = liveX to liveY
                             matchedDesc = "$rLabel (warna ${rule.color})"
                             break
                         }
@@ -4083,7 +4087,8 @@ class MacroRunner(
                 targetBranchId = action.foundBranchId
             )
         } else {
-            runtime.log(LogLevel.COLOR, "Warna ${action.color} tidak cocok.")
+            val actualTag = lastArgb?.let { " (terbaca ${ColorUtil.toHex(it)} di $sx,$sy)" } ?: " (tangkap layar belum aktif)"
+            runtime.log(LogLevel.COLOR, "Warna ${action.color} tidak cocok$actualTag.")
             return handleBranch(
                 action.elseActions, action.notFound, macro, startedAt, maxDurationMs, depth,
                 targetBranchId = action.notFoundBranchId

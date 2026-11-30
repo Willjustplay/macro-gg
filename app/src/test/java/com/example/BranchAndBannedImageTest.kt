@@ -28,6 +28,7 @@ import com.example.data.TrackObjectAction
 import com.example.data.branchIdOfAction
 import com.example.data.imageNames
 import com.example.data.moveActionToBranch
+import com.example.vision.ColorUtil
 import com.example.vision.Frame
 import com.example.vision.OcrBlock
 import com.example.vision.PreparedTemplate
@@ -1669,5 +1670,70 @@ class BranchAndBannedImageTest {
         assertEquals(220, rlc.sampleY)
         assertEquals(16, rlc.tolerance)
         assertFalse(rlc.matchSamplePointOnly)
+    }
+
+    @Test
+    fun colorUtil_mapScreenPointToBitmapMapsEdgesCenterAndDownscaledResolutionsAccurately() {
+        // 1:1 native resolution
+        assertEquals(0 to 0, ColorUtil.mapScreenPointToBitmap(0, 0, 1080, 2400, 1080, 2400))
+        assertEquals(540 to 1200, ColorUtil.mapScreenPointToBitmap(540, 1200, 1080, 2400, 1080, 2400))
+        assertEquals(1079 to 2399, ColorUtil.mapScreenPointToBitmap(1079, 2399, 1080, 2400, 1080, 2400))
+        assertEquals(0 to 0, ColorUtil.mapScreenPointToBitmap(-15, -4, 1080, 2400, 1080, 2400))
+        assertEquals(1079 to 2399, ColorUtil.mapScreenPointToBitmap(1200, 2600, 1080, 2400, 1080, 2400))
+
+        // Downscaled 1080x2400 -> 720x1600 (2/3 scale)
+        assertEquals(0 to 0, ColorUtil.mapScreenPointToBitmap(0, 0, 1080, 2400, 720, 1600))
+        assertEquals(360 to 800, ColorUtil.mapScreenPointToBitmap(540, 1200, 1080, 2400, 720, 1600))
+        assertEquals(719 to 1599, ColorUtil.mapScreenPointToBitmap(1079, 2399, 1080, 2400, 720, 1600))
+
+        // Half-scale 1080x1920 -> 540x960
+        assertEquals(100 to 150, ColorUtil.mapScreenPointToBitmap(200, 300, 1080, 1920, 540, 960))
+        assertEquals(100 to 150, ColorUtil.mapScreenPointToBitmap(201, 301, 1080, 1920, 540, 960))
+        assertEquals(539 to 959, ColorUtil.mapScreenPointToBitmap(1079, 1919, 1080, 1920, 540, 960))
+    }
+
+    @Test
+    fun branchRouter_colorRuleSamplesScaledFramePixelAndClicksExactLiveScreenCoordinate() = runTest {
+        // Live physical screen is 1080x1920, while captured frame is half-scale 540x960.
+        val frame = blankScreen(540, 960)
+        // Paint ONLY the single exact mapped pixel (150, 225) corresponding to live screen (300, 450).
+        val targetArgb = ColorUtil.parseHex("#22C55E")!!
+        frame.pixels[225 * frame.width + 150] = targetArgb
+
+        val rt = FakeRuntime(
+            frameProvider = { frame },
+            screenWidth = 1080,
+            screenHeight = 1920
+        )
+        val macro = Macro(
+            loopCount = 1,
+            sourceWidth = 1080,
+            sourceHeight = 1920,
+            actions = listOf(
+                BranchRouterAction(
+                    rules = listOf(
+                        BranchRouteRule(
+                            label = "Hijau Akurat",
+                            conditionType = BranchConditionType.COLOR,
+                            x = 300,
+                            y = 450,
+                            color = "#22C55E",
+                            tolerance = 5,
+                            clickOnFound = true,
+                            outcome = BranchOutcomeAction.CONTINUE
+                        )
+                    ),
+                    fallbackOutcome = BranchOutcomeAction.STOP_MACRO,
+                    delayAfterMs = 0
+                )
+            )
+        )
+
+        MacroRunner(rt).run(macro)
+
+        assertEquals(1, rt.clicks.size)
+        val (clickX, clickY, _) = rt.clicks.single()
+        assertEquals(300, clickX)
+        assertEquals(450, clickY)
     }
 }

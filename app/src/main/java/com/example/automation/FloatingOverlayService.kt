@@ -72,6 +72,7 @@ import com.example.data.isSwitchAccountAction
 import com.example.data.kind
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -132,8 +133,10 @@ class FloatingOverlayService : Service() {
 
     private var colorSpyView: View? = null
     private var colorSpyParams: WindowManager.LayoutParams? = null
+    private var colorSpyReticle: View? = null
     private var colorSpySwatch: View? = null
     private var colorSpyLabel: TextView? = null
+    private var colorSpyRefreshJob: Job? = null
     private var isColorSpyVisible = false
 
     private var cropOverlayView: View? = null
@@ -411,7 +414,11 @@ class FloatingOverlayService : Service() {
     }
 
     private fun applyFullScreenCutout(params: WindowManager.LayoutParams) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            params.fitInsetsTypes = 0
+            params.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             params.layoutInDisplayCutoutMode =
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
         }
@@ -1194,9 +1201,117 @@ class FloatingOverlayService : Service() {
             }
         }
 
+        fun buildFullScreenPickerParams(): WindowManager.LayoutParams =
+            WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                overlayType(),
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
+            ).also { applyFullScreenCutout(it) }
+
         if (sampleColor) {
-            ScreenCaptureService.highFrequencyCapture = true
+            if (!ScreenCaptureService.isCapturing.value) {
+                Toast.makeText(
+                    this,
+                    "Izinkan tangkap layar untuk mengambil titik & warna akurat",
+                    Toast.LENGTH_SHORT
+                ).show()
+                ScreenCapturePermissionActivity.request(this) {
+                    mainHandler.post { launchTargetPicker(actionId, reopenSettingsActionId) }
+                }
+                return
+            }
+
+            serviceScope.launch {
+                val snapshot = captureCleanScreenSnapshot()
+                if (snapshot == null || snapshot.isRecycled) {
+                    setOverlayChromeVisibility(View.VISIBLE)
+                    applyMarkerVisibility()
+                    Toast.makeText(
+                        this@FloatingOverlayService,
+                        "Gagal mengambil tangkapan layar. Coba lagi.",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    return@launch
+                }
+
+                refreshScreenSize()
+                val sw = screenWidth.coerceAtLeast(1)
+                val sh = screenHeight.coerceAtLeast(1)
+                val clampedX1 = x1.coerceIn(0, (sw - 1).coerceAtLeast(0))
+                val clampedY1 = y1.coerceIn(0, (sh - 1).coerceAtLeast(0))
+                val initialHex = sampleSnapshotHex(snapshot, clampedX1, clampedY1, sw, sh) ?: initHex
+
+                targetPickerSnapshot?.let { if (!it.isRecycled) it.recycle() }
+                targetPickerSnapshot = snapshot
+
+                val picker = OverlayTargetPickerView(
+                    context = this@FloatingOverlayService,
+                    title = title,
+                    accentHex = accentHex,
+                    isDualPoint = false,
+                    initialX1 = clampedX1,
+                    initialY1 = clampedY1,
+                    sampleColor = true,
+                    initialHexColor = initialHex,
+                    backgroundSnapshot = snapshot,
+                    screenWidth = sw,
+                    screenHeight = sh,
+                    pixelSampler = { px, py -> sampleSnapshotHex(snapshot, px, py, sw, sh) },
+                    onSave = { nx1, ny1, nx2, ny2, hex ->
+                        val finalHex = hex ?: sampleSnapshotHex(snapshot, nx1, ny1, sw, sh) ?: initHex
+                        AutomationCoordinator.updateTargetFromScreen(
+                            actionId = actionId,
+                            screenX1 = nx1,
+                            screenY1 = ny1,
+                            screenX2 = nx2,
+                            screenY2 = ny2,
+                            hexColor = finalHex,
+                            screenW = sw,
+                            screenH = sh
+                        )
+                        if (finalHex != null) {
+                            AutomationCoordinator.publishPickedPixel(nx1, ny1, finalHex)
+                        }
+                        dismissTargetPicker()
+                        val msg = if (finalHex != null) {
+                            "Warna $finalHex disimpan ($nx1, $ny1)"
+                        } else {
+                            "Posisi target disimpan ($nx1, $ny1)"
+                        }
+                        Toast.makeText(this@FloatingOverlayService, msg, Toast.LENGTH_SHORT).show()
+                        if (reopenSettingsActionId != null) {
+                            val tabIdx = overlayTabForAction(reopenSettingsActionId)
+                            showMacroSettingsPanel(
+                                initialTab = tabIdx,
+                                initialEditActionId = reopenSettingsActionId
+                            )
+                        }
+                    },
+                    onCancel = {
+                        dismissTargetPicker()
+                        if (reopenSettingsActionId != null) {
+                            val tabIdx = overlayTabForAction(reopenSettingsActionId)
+                            showMacroSettingsPanel(
+                                initialTab = tabIdx,
+                                initialEditActionId = reopenSettingsActionId
+                            )
+                        }
+                    }
+                )
+
+                if (safeAddView(picker, buildFullScreenPickerParams())) {
+                    targetPickerView = picker
+                } else {
+                    dismissTargetPicker()
+                }
+            }
+            return
         }
+
         setOverlayChromeVisibility(View.INVISIBLE)
 
         val picker = OverlayTargetPickerView(
@@ -1208,9 +1323,11 @@ class FloatingOverlayService : Service() {
             initialY1 = y1,
             initialX2 = x2,
             initialY2 = y2,
-            sampleColor = sampleColor,
+            sampleColor = false,
             initialHexColor = initHex,
-            pixelSampler = if (sampleColor) { px, py -> ScreenCaptureService.samplePixelHex(px, py) } else null,
+            screenWidth = screenWidth,
+            screenHeight = screenHeight,
+            pixelSampler = null,
             onSave = { nx1, ny1, nx2, ny2, hex ->
                 refreshScreenSize()
                 AutomationCoordinator.updateTargetFromScreen(
@@ -1223,9 +1340,6 @@ class FloatingOverlayService : Service() {
                     screenW = screenWidth,
                     screenH = screenHeight
                 )
-                if (sampleColor && hex != null) {
-                    AutomationCoordinator.publishPickedPixel(nx1, ny1, hex)
-                }
                 dismissTargetPicker()
                 val savedMsg = if (isDual) {
                     "Garis target disimpan ($nx1,$ny1) → ($nx2,$ny2)"
@@ -1247,22 +1361,71 @@ class FloatingOverlayService : Service() {
             }
         )
 
-        val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
-            overlayType(),
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSLUCENT
-        ).also { applyFullScreenCutout(it) }
-
-        if (safeAddView(picker, params)) {
+        if (safeAddView(picker, buildFullScreenPickerParams())) {
             targetPickerView = picker
         } else {
             setOverlayChromeVisibility(View.VISIBLE)
             applyMarkerVisibility()
         }
+    }
+
+    /**
+     * Hides overlay chrome, temporarily enables high-frequency capture, waits for the compositor
+     * to clear overlay surfaces, flushes any throttled ImageReader frame, and captures an
+     * uncontaminated full-screen bitmap copy.
+     *
+     * Leaves overlay chrome INVISIBLE on return so full-screen pickers can attach directly over
+     * the frozen frame without flashing; callers MUST restore chrome visibility if they abort.
+     */
+    private suspend fun captureCleanScreenSnapshot(): Bitmap? {
+        setOverlayChromeVisibility(View.INVISIBLE)
+        val wasHighFreq = ScreenCaptureService.highFrequencyCapture
+        ScreenCaptureService.highFrequencyCapture = true
+        return try {
+            delay(170L)
+            ScreenCaptureService.requestImmediateFrameFlush()
+            delay(50L)
+            var bmp = withContext(Dispatchers.Default) {
+                ScreenCaptureService.captureBitmapCopy()
+            }
+            var attempt = 0
+            while ((bmp == null || bmp.isRecycled) && attempt < 3) {
+                attempt++
+                ScreenCaptureService.requestImmediateFrameFlush()
+                delay(65L)
+                bmp = withContext(Dispatchers.Default) {
+                    ScreenCaptureService.captureBitmapCopy()
+                }
+            }
+            bmp?.takeUnless { it.isRecycled }
+        } finally {
+            if (!wasHighFreq &&
+                AutomationCoordinator.engineState.value != EngineState.RUNNING &&
+                !isColorSpyVisible
+            ) {
+                ScreenCaptureService.highFrequencyCapture = false
+            }
+        }
+    }
+
+    private fun sampleSnapshotHex(
+        snapshot: Bitmap,
+        px: Int,
+        py: Int,
+        sw: Int,
+        sh: Int
+    ): String? {
+        if (snapshot.isRecycled || snapshot.width <= 0 || snapshot.height <= 0) return null
+        val (bx, by) = com.example.vision.ColorUtil.mapScreenPointToBitmap(
+            x = px,
+            y = py,
+            screenW = sw,
+            screenH = sh,
+            bmpW = snapshot.width,
+            bmpH = snapshot.height
+        )
+        val argb = runCatching { snapshot.getPixel(bx, by) }.getOrNull() ?: return null
+        return com.example.vision.ColorUtil.toHex(argb)
     }
 
     private fun launchBannedColorPicker(
@@ -1282,12 +1445,8 @@ class FloatingOverlayService : Service() {
             return
         }
 
-        setOverlayChromeVisibility(View.INVISIBLE)
         serviceScope.launch {
-            delay(160L)
-            val snapshot = withContext(Dispatchers.Default) {
-                ScreenCaptureService.captureBitmapCopy()
-            }
+            val snapshot = captureCleanScreenSnapshot()
             if (snapshot == null || snapshot.isRecycled) {
                 setOverlayChromeVisibility(View.VISIBLE)
                 applyMarkerVisibility()
@@ -1304,19 +1463,9 @@ class FloatingOverlayService : Service() {
                 "🎨 Geser Titik Sampel Warna Terlarang"
             }
 
-            fun sampleFromSnapshot(px: Int, py: Int): String? {
-                if (snapshot.isRecycled || snapshot.width <= 0 || snapshot.height <= 0) return null
-                val bx = if (snapshot.width != sw) ((px.toLong() * snapshot.width) / sw).toInt() else px
-                val by = if (snapshot.height != sh) ((py.toLong() * snapshot.height) / sh).toInt() else py
-                val argb = runCatching {
-                    snapshot.getPixel(bx.coerceIn(0, snapshot.width - 1), by.coerceIn(0, snapshot.height - 1))
-                }.getOrNull() ?: return null
-                return com.example.vision.ColorUtil.toHex(argb)
-            }
-
             val initX = sw / 2
             val initY = sh / 2
-            val initHex = sampleFromSnapshot(initX, initY) ?: "#EF4444"
+            val initHex = sampleSnapshotHex(snapshot, initX, initY, sw, sh) ?: "#EF4444"
 
             targetPickerSnapshot?.let { if (!it.isRecycled) it.recycle() }
             targetPickerSnapshot = snapshot
@@ -1331,9 +1480,11 @@ class FloatingOverlayService : Service() {
                 sampleColor = true,
                 initialHexColor = initHex,
                 backgroundSnapshot = snapshot,
-                pixelSampler = ::sampleFromSnapshot,
+                screenWidth = sw,
+                screenHeight = sh,
+                pixelSampler = { px, py -> sampleSnapshotHex(snapshot, px, py, sw, sh) },
                 onSave = { nx1, ny1, _, _, hex ->
-                    val finalHex = hex ?: sampleFromSnapshot(nx1, ny1) ?: "#EF4444"
+                    val finalHex = hex ?: sampleSnapshotHex(snapshot, nx1, ny1, sw, sh) ?: "#EF4444"
                     AutomationCoordinator.publishPickedPixel(nx1, ny1, finalHex)
                     if (isPerAction) {
                         AutomationCoordinator.addBannedColorToImageAction(
@@ -1543,13 +1694,9 @@ class FloatingOverlayService : Service() {
             return
         }
 
-        // Briefly hide overlay chrome, capture snapshot off the UI thread so it never stalls
-        setOverlayChromeVisibility(View.INVISIBLE)
+        // Briefly hide overlay chrome, flush throttled idle frame, and capture snapshot off UI thread
         serviceScope.launch {
-            delay(160L)
-            val snapshot = withContext(Dispatchers.Default) {
-                ScreenCaptureService.captureBitmapCopy()
-            }
+            val snapshot = captureCleanScreenSnapshot()
             setOverlayChromeVisibility(View.VISIBLE)
             applyMarkerVisibility()
             if (snapshot == null) {
@@ -1580,12 +1727,8 @@ class FloatingOverlayService : Service() {
             return
         }
 
-        setOverlayChromeVisibility(View.INVISIBLE)
         serviceScope.launch {
-            delay(160L)
-            val snapshot = withContext(Dispatchers.Default) {
-                ScreenCaptureService.captureBitmapCopy()
-            }
+            val snapshot = captureCleanScreenSnapshot()
             setOverlayChromeVisibility(View.VISIBLE)
             applyMarkerVisibility()
             if (snapshot == null) {
@@ -1817,6 +1960,7 @@ class FloatingOverlayService : Service() {
         logOverlayView?.visibility = visibility
         colorSpyView?.visibility = visibility
         swipePathView?.visibility = visibility
+        actionTestPillView?.visibility = visibility
         markerViews.forEach { (v, _) -> v.visibility = visibility }
     }
 
@@ -2780,11 +2924,76 @@ class FloatingOverlayService : Service() {
         if (isColorSpyVisible) removeColorSpy() else showColorSpy()
     }
 
+    @SuppressLint("ClickableViewAccessibility")
     private fun showColorSpy() {
+        if (!ScreenCaptureService.isCapturing.value) {
+            Toast.makeText(this, "Izinkan tangkap layar untuk menggunakan Color Spy", Toast.LENGTH_SHORT).show()
+            ScreenCapturePermissionActivity.request(this) {
+                mainHandler.post { if (!isColorSpyVisible) showColorSpy() }
+            }
+            return
+        }
+        refreshScreenSize()
+
         val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setBackgroundColor(Color.TRANSPARENT)
+        }
+
+        // Hollow 36dp bullseye reticle: outer ring + 4 ticks stopping 6dp before center,
+        // leaving the center 12dp circle 100% transparent so MediaProjection reads pure underlying pixels.
+        val reticleSize = dp(36)
+        val reticle = object : View(this) {
+            private val outerShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = dp(3).toFloat().coerceAtLeast(3f)
+                color = Color.argb(215, 0, 0, 0)
+                strokeCap = Paint.Cap.ROUND
+            }
+            private val innerCyanPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = dp(2).toFloat().coerceAtLeast(1.6f)
+                color = Color.parseColor("#22D3EE")
+                strokeCap = Paint.Cap.ROUND
+            }
+
+            override fun onDraw(canvas: Canvas) {
+                super.onDraw(canvas)
+                val cx = width / 2f
+                val cy = height / 2f
+                val ringR = dp(12).toFloat()
+                val innerGap = dp(6).toFloat()
+                val outerTip = dp(17).toFloat()
+
+                fun drawCrosshair(paint: Paint) {
+                    canvas.drawCircle(cx, cy, ringR, paint)
+                    canvas.drawLine(cx - outerTip, cy, cx - innerGap, cy, paint)
+                    canvas.drawLine(cx + innerGap, cy, cx + outerTip, cy, paint)
+                    canvas.drawLine(cx, cy - outerTip, cx, cy - innerGap, paint)
+                    canvas.drawLine(cx, cy + innerGap, cx, cy + outerTip, paint)
+                }
+
+                drawCrosshair(outerShadowPaint)
+                drawCrosshair(innerCyanPaint)
+            }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(reticleSize, reticleSize)
+            setBackgroundColor(Color.TRANSPARENT)
+        }
+        colorSpyReticle = reticle
+        root.addView(reticle)
+
+        val pill = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(7), dp(5), dp(7), dp(5))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(4)
+            }
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#EB0A1020"))
                 cornerRadius = dp(14).toFloat()
@@ -2793,7 +3002,7 @@ class FloatingOverlayService : Service() {
         }
 
         val swatch = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(5) }
+            layoutParams = LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginEnd = dp(5) }
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.parseColor("#22D3EE"))
@@ -2801,12 +3010,12 @@ class FloatingOverlayService : Service() {
             }
         }
         colorSpySwatch = swatch
-        root.addView(swatch)
+        pill.addView(swatch)
 
         val label = TextView(this).apply {
             text = "Bidik warna"
             setTextColor(Color.WHITE)
-            textSize = 10f
+            textSize = 9.5f
             typeface = Typeface.MONOSPACE
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -2814,74 +3023,160 @@ class FloatingOverlayService : Service() {
             ).apply { marginEnd = dp(5) }
         }
         colorSpyLabel = label
-        root.addView(label)
+        pill.addView(label)
 
-        root.addView(makeCompactButton("Salin", "#0891B2", marginEndDp = 4) {
-            val p = colorSpyParams ?: return@makeCompactButton
-            val hex = ScreenCaptureService.samplePixelHex(p.x, p.y) ?: "#000000"
-            AutomationCoordinator.publishPickedPixel(p.x, p.y, hex)
-            val clip = getSystemService(ClipboardManager::class.java)
-            clip?.setPrimaryClip(ClipData.newPlainText("Wjust macro Color", "${p.x}, ${p.y}, \"$hex\""))
-            Toast.makeText(this, "Disalin: (${p.x},${p.y}) $hex", Toast.LENGTH_SHORT).show()
-        })
+        fun currentReticleScreenPoint(): Pair<Int, Int> {
+            val loc = IntArray(2)
+            reticle.getLocationOnScreen(loc)
+            val halfW = if (reticle.width > 0) reticle.width / 2 else reticleSize / 2
+            val halfH = if (reticle.height > 0) reticle.height / 2 else reticleSize / 2
+            val tipX = (loc[0] + halfW).coerceIn(0, (screenWidth - 1).coerceAtLeast(0))
+            val tipY = (loc[1] + halfH).coerceIn(0, (screenHeight - 1).coerceAtLeast(0))
+            return tipX to tipY
+        }
 
-        root.addView(makeCompactButton("+Aksi", "#7C3AED", marginEndDp = 4) {
-            val p = colorSpyParams ?: return@makeCompactButton
-            val hex = ScreenCaptureService.samplePixelHex(p.x, p.y) ?: "#FFFFFF"
-            AutomationCoordinator.publishPickedPixel(p.x, p.y, hex)
-            AutomationCoordinator.updateActiveMacro(persist = true) { macro ->
-                macro.copy(actions = macro.actions + ColorAction(x = p.x, y = p.y, color = hex))
-            }
-            Toast.makeText(this, "Deteksi Warna $hex ditambahkan", Toast.LENGTH_SHORT).show()
-        })
-
-        root.addView(makeCompactButton("⛔Ban", "#DC2626", marginEndDp = 0) {
-            val p = colorSpyParams ?: return@makeCompactButton
-            val hex = ScreenCaptureService.samplePixelHex(p.x, p.y) ?: "#EF4444"
+        fun sampleAtReticle(): Triple<Int, Int, String?> {
             refreshScreenSize()
-            AutomationCoordinator.publishPickedPixel(p.x, p.y, hex)
-            AutomationCoordinator.addBannedColorToActiveMacro(p.x, p.y, hex, screenWidth, screenHeight)
-            Toast.makeText(this, "⛔ Warna terlarang $hex (${p.x},${p.y}) ditambahkan!", Toast.LENGTH_SHORT).show()
+            val (tipX, tipY) = currentReticleScreenPoint()
+            val hex = ScreenCaptureService.samplePixelHex(tipX, tipY, screenWidth, screenHeight)
+            return Triple(tipX, tipY, hex)
+        }
+
+        fun refreshColorSpyReadout() {
+            if (!isColorSpyVisible || colorSpyView == null) return
+            val (tipX, tipY, sampled) = sampleAtReticle()
+            if (sampled != null) {
+                colorSpyLabel?.text = "($tipX,$tipY) $sampled"
+                runCatching {
+                    (colorSpySwatch?.background as? GradientDrawable)?.setColor(Color.parseColor(sampled))
+                }
+            } else {
+                colorSpyLabel?.text = "($tipX,$tipY) Menunggu..."
+            }
+        }
+
+        pill.addView(makeCompactButton("Salin", "#0891B2", marginEndDp = 3) {
+            val (tipX, tipY, sampled) = sampleAtReticle()
+            val hex = sampled ?: run {
+                Toast.makeText(this, "Frame layar belum tersedia. Coba lagi.", Toast.LENGTH_SHORT).show()
+                return@makeCompactButton
+            }
+            AutomationCoordinator.publishPickedPixel(tipX, tipY, hex)
+            val clip = getSystemService(ClipboardManager::class.java)
+            clip?.setPrimaryClip(ClipData.newPlainText("Wjust macro Color", "$tipX, $tipY, \"$hex\""))
+            Toast.makeText(this, "Disalin: ($tipX,$tipY) $hex", Toast.LENGTH_SHORT).show()
         })
+
+        pill.addView(makeCompactButton("+Aksi", "#7C3AED", marginEndDp = 3) {
+            val (tipX, tipY, sampled) = sampleAtReticle()
+            val hex = sampled ?: run {
+                Toast.makeText(this, "Frame layar belum tersedia. Coba lagi.", Toast.LENGTH_SHORT).show()
+                return@makeCompactButton
+            }
+            AutomationCoordinator.publishPickedPixel(tipX, tipY, hex)
+            AutomationCoordinator.addColorActionFromOverlay(tipX, tipY, hex, screenWidth, screenHeight)
+            Toast.makeText(this, "Deteksi Warna $hex ($tipX,$tipY) ditambahkan", Toast.LENGTH_SHORT).show()
+        })
+
+        pill.addView(makeCompactButton("⛔Ban", "#DC2626", marginEndDp = 3) {
+            val (tipX, tipY, sampled) = sampleAtReticle()
+            val hex = sampled ?: run {
+                Toast.makeText(this, "Frame layar belum tersedia. Coba lagi.", Toast.LENGTH_SHORT).show()
+                return@makeCompactButton
+            }
+            AutomationCoordinator.publishPickedPixel(tipX, tipY, hex)
+            AutomationCoordinator.addBannedColorToActiveMacro(tipX, tipY, hex, screenWidth, screenHeight)
+            Toast.makeText(this, "⛔ Warna terlarang $hex ($tipX,$tipY) ditambahkan!", Toast.LENGTH_SHORT).show()
+        })
+
+        pill.addView(makeCompactButton("✕", "#475569", marginEndDp = 0) {
+            removeColorSpy()
+        })
+
+        root.addView(pill)
 
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             overlayType(),
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = screenWidth / 4
-            y = screenHeight / 3
-        }
+            x = (screenWidth / 3).coerceAtLeast(0)
+            y = (screenHeight / 3).coerceAtLeast(0)
+        }.also { applyFullScreenCutout(it) }
 
-        attachDragBehavior(root, params) { nx, ny ->
-            val sampled = ScreenCaptureService.samplePixelHex(nx, ny)
-            if (sampled != null) {
-                colorSpyLabel?.text = "($nx,$ny) $sampled"
-                try {
-                    (colorSpySwatch?.background as? GradientDrawable)?.setColor(Color.parseColor(sampled))
-                } catch (_: Throwable) {}
-            } else {
-                colorSpyLabel?.text = "($nx,$ny) Aktifkan Layar"
+        // Dedicated drag handler so the hollow reticle center can reach all 4 physical edges (0..W-1, 0..H-1)
+        // even when the wider bottom pill overhangs the left/right edge.
+        var initialX = 0
+        var initialY = 0
+        var initialTouchX = 0f
+        var initialTouchY = 0f
+        var moved = false
+        val spyDragListener = View.OnTouchListener { _, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    initialX = params.x
+                    initialY = params.y
+                    initialTouchX = event.rawX
+                    initialTouchY = event.rawY
+                    moved = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.rawX - initialTouchX).toInt()
+                    val dy = (event.rawY - initialTouchY).toInt()
+                    if (moved || abs(dx) > 3 || abs(dy) > 3) {
+                        moved = true
+                        val halfRootW = (root.width / 2).coerceAtLeast(reticleSize / 2)
+                        val halfReticleH = (reticle.height / 2).coerceAtLeast(reticleSize / 2)
+                        params.x = (initialX + dx).coerceIn(-halfRootW, (screenWidth - halfRootW).coerceAtLeast(0))
+                        params.y = (initialY + dy).coerceIn(-halfReticleH, (screenHeight - halfReticleH).coerceAtLeast(0))
+                        try {
+                            windowManager.updateViewLayout(root, params)
+                            refreshColorSpyReadout()
+                        } catch (_: Throwable) {}
+                    }
+                    true
+                }
+                else -> moved
             }
         }
+        reticle.setOnTouchListener(spyDragListener)
+        pill.setOnTouchListener(spyDragListener)
 
         if (safeAddView(root, params)) {
             colorSpyView = root
             colorSpyParams = params
             isColorSpyVisible = true
             ScreenCaptureService.highFrequencyCapture = true
+            ScreenCaptureService.requestImmediateFrameFlush()
+            colorSpyRefreshJob?.cancel()
+            colorSpyRefreshJob = serviceScope.launch {
+                while (isColorSpyVisible) {
+                    refreshColorSpyReadout()
+                    delay(200L)
+                }
+            }
+        } else {
+            colorSpyReticle = null
+            colorSpySwatch = null
+            colorSpyLabel = null
         }
     }
 
     private fun removeColorSpy() {
+        colorSpyRefreshJob?.cancel()
+        colorSpyRefreshJob = null
         colorSpyView?.let {
             try { windowManager.removeView(it) } catch (_: Throwable) {}
         }
         colorSpyView = null
         colorSpyParams = null
+        colorSpyReticle = null
         colorSpySwatch = null
         colorSpyLabel = null
         isColorSpyVisible = false

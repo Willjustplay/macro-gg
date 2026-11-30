@@ -835,6 +835,35 @@ object AutomationCoordinator {
         ExecutionLogBus.color("⛔ Warna terlarang $cleanHex ($screenX, $screenY) ditambahkan ke aksi Deteksi Gambar.")
     }
 
+    fun addColorActionFromOverlay(
+        screenX: Int,
+        screenY: Int,
+        hexColor: String,
+        screenW: Int = 0,
+        screenH: Int = 0,
+        tolerance: Int = 18
+    ) {
+        if (rejectIfActiveMacroLocked()) return
+        val parsed = com.example.vision.ColorUtil.parseHex(hexColor) ?: return
+        val cleanHex = com.example.vision.ColorUtil.toHex(parsed)
+        val (sw, sh) = resolveScreenSize(screenW, screenH)
+        _activeMode.value = AutomationMode.MACRO
+        updateActiveMacro(persist = true) { macro ->
+            val base = ResolutionScaler.ensureAuthoringResolution(macro, sw, sh)
+            val t = ResolutionScaler.forMacro(base, sw, sh)
+            val (ax, ay) = t.unscalePoint(screenX, screenY)
+            base.copy(
+                actions = base.actions + ColorAction(
+                    x = ax,
+                    y = ay,
+                    color = cleanHex,
+                    tolerance = tolerance.coerceIn(0, 100)
+                )
+            )
+        }
+        ExecutionLogBus.color("Deteksi Warna $cleanHex di ($screenX, $screenY) ditambahkan.")
+    }
+
     fun addStuckActionFromOverlay(ref: ContainerRef, action: Action, screenW: Int = 0, screenH: Int = 0) {
         if (rejectIfActiveMacroLocked()) return
         val (sw, sh) = resolveScreenSize(screenW, screenH)
@@ -1722,7 +1751,8 @@ object AutomationCoordinator {
                 }
 
                 override fun getColorArgb(x: Int, y: Int): Int? {
-                    val argb = ScreenCaptureService.samplePixelArgb(x, y)
+                    val (sw, sh) = resolveScreenSize(0, 0)
+                    val argb = ScreenCaptureService.samplePixelArgb(x, y, sw, sh)
                     if (argb == null) ExecutionLogBus.warn("getColor($x,$y): Tangkap layar belum aktif.")
                     return argb
                 }
@@ -2120,7 +2150,8 @@ object AutomationCoordinator {
         }
 
         override fun captureFrame(): Frame? = ScreenCaptureService.captureFrame()
-        override fun samplePixelArgb(x: Int, y: Int): Int? = ScreenCaptureService.samplePixelArgb(x, y)
+        override fun samplePixelArgb(x: Int, y: Int): Int? =
+            ScreenCaptureService.samplePixelArgb(x, y, screenWidth, screenHeight)
         override suspend fun recognizeText(region: Region?): List<OcrBlock> =
             recognizeText(region, enhanced = false)
 

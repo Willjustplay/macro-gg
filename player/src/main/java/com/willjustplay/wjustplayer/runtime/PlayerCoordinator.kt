@@ -788,7 +788,8 @@ object PlayerCoordinator {
                 }
 
                 override fun captureFrame(): Frame? = PlayerScreenCaptureService.captureFrame()
-                override fun samplePixelArgb(x: Int, y: Int): Int? = PlayerScreenCaptureService.samplePixelArgb(x, y)
+                override fun samplePixelArgb(x: Int, y: Int): Int? =
+                    PlayerScreenCaptureService.samplePixelArgb(x, y, screenWidth, screenHeight)
                 override suspend fun recognizeText(region: Region?): List<OcrBlock> =
                     recognizeText(region, enhanced = false)
 

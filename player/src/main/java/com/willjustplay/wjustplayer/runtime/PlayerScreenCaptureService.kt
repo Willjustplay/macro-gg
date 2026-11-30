@@ -565,13 +565,12 @@ class PlayerScreenCaptureService : Service() {
             }
         }
 
-        fun samplePixelArgb(x: Int, y: Int): Int? {
+        fun samplePixelArgb(x: Int, y: Int, screenW: Int = 0, screenH: Int = 0): Int? {
             synchronized(frameLock) {
                 val bmp = latestBitmap ?: return null
                 if (bmp.isRecycled) return null
                 return try {
-                    val cx = x.coerceIn(0, bmp.width - 1)
-                    val cy = y.coerceIn(0, bmp.height - 1)
+                    val (cx, cy) = ColorUtil.mapScreenPointToBitmap(x, y, screenW, screenH, bmp.width, bmp.height)
                     bmp.getPixel(cx, cy)
                 } catch (_: Throwable) {
                     null
@@ -579,13 +578,20 @@ class PlayerScreenCaptureService : Service() {
             }
         }
 
-        fun samplePixelHex(x: Int, y: Int): String? {
-            val argb = samplePixelArgb(x, y) ?: return null
+        fun samplePixelHex(x: Int, y: Int, screenW: Int = 0, screenH: Int = 0): String? {
+            val argb = samplePixelArgb(x, y, screenW, screenH) ?: return null
             return ColorUtil.toHex(argb)
         }
 
-        fun matchesColor(x: Int, y: Int, targetHex: String, tolerance: Int = 15): Boolean {
-            val argb = samplePixelArgb(x, y) ?: return false
+        fun matchesColor(
+            x: Int,
+            y: Int,
+            targetHex: String,
+            tolerance: Int = 15,
+            screenW: Int = 0,
+            screenH: Int = 0
+        ): Boolean {
+            val argb = samplePixelArgb(x, y, screenW, screenH) ?: return false
             return ColorUtil.matches(argb, targetHex, tolerance)
         }
     }

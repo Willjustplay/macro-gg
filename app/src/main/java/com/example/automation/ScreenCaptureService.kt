@@ -570,13 +570,36 @@ class ScreenCaptureService : Service() {
             }
         }
 
-        fun samplePixelArgb(x: Int, y: Int): Int? {
+        /**
+         * Forces any throttled pending frame (or latest ImageReader buffer) to be copied immediately
+         * so taking a clean screenshot after hiding overlay chrome never returns a stale frame.
+         */
+        fun requestImmediateFrameFlush() {
+            val inst = activeInstance ?: return
+            val handler = inst.captureHandler ?: return
+            handler.post {
+                inst.lastFrameCopyMs = 0L
+                val pending = inst.pendingImage
+                if (pending != null) {
+                    inst.pendingImage = null
+                    inst.pendingFlushScheduled = false
+                    handler.removeCallbacks(inst.flushPendingRunnable)
+                    inst.copyImageToLatestBitmap(pending, captureWidth, captureHeight)
+                } else {
+                    val latest = runCatching { inst.imageReader?.acquireLatestImage() }.getOrNull()
+                    if (latest != null) {
+                        inst.copyImageToLatestBitmap(latest, captureWidth, captureHeight)
+                    }
+                }
+            }
+        }
+
+        fun samplePixelArgb(x: Int, y: Int, screenW: Int = 0, screenH: Int = 0): Int? {
             synchronized(frameLock) {
                 val bmp = latestBitmap ?: return null
                 if (bmp.isRecycled) return null
                 return try {
-                    val cx = x.coerceIn(0, bmp.width - 1)
-                    val cy = y.coerceIn(0, bmp.height - 1)
+                    val (cx, cy) = ColorUtil.mapScreenPointToBitmap(x, y, screenW, screenH, bmp.width, bmp.height)
                     bmp.getPixel(cx, cy)
                 } catch (_: Throwable) {
                     null
@@ -584,13 +607,20 @@ class ScreenCaptureService : Service() {
             }
         }
 
-        fun samplePixelHex(x: Int, y: Int): String? {
-            val argb = samplePixelArgb(x, y) ?: return null
+        fun samplePixelHex(x: Int, y: Int, screenW: Int = 0, screenH: Int = 0): String? {
+            val argb = samplePixelArgb(x, y, screenW, screenH) ?: return null
             return ColorUtil.toHex(argb)
         }
 
-        fun matchesColor(x: Int, y: Int, targetHex: String, tolerance: Int = 15): Boolean {
-            val argb = samplePixelArgb(x, y) ?: return false
+        fun matchesColor(
+            x: Int,
+            y: Int,
+            targetHex: String,
+            tolerance: Int = 15,
+            screenW: Int = 0,
+            screenH: Int = 0
+        ): Boolean {
+            val argb = samplePixelArgb(x, y, screenW, screenH) ?: return false
             return ColorUtil.matches(argb, targetHex, tolerance)
         }
     }
