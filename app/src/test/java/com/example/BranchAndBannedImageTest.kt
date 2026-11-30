@@ -13,6 +13,7 @@ import com.example.data.BranchRouterAction
 import com.example.data.ClickAction
 import com.example.data.GoToBranchAction
 import com.example.data.ImageAction
+import com.example.data.ImageMatchMode
 import com.example.data.LongPressAction
 import com.example.data.Macro
 import com.example.data.MacroBranch
@@ -1735,5 +1736,89 @@ class BranchAndBannedImageTest {
         val (clickX, clickY, _) = rt.clicks.single()
         assertEquals(300, clickX)
         assertEquals(450, clickY)
+    }
+
+    @Test
+    fun imageAction_matchModeRespectsShapeAndColorAndPersistsInWjmBundle() = runTest {
+        fun makeSolidIcon(fillArgb: Int): Frame {
+            val w = 36
+            val h = 36
+            val px = IntArray(w * h)
+            for (y in 0 until h) {
+                for (x in 0 until w) {
+                    val isBorder = x < 3 || x >= w - 3 || y < 3 || y >= h - 3
+                    val isPlus = (x in 15..20 && y in 8..27) || (x in 8..27 && y in 15..20)
+                    px[y * w + x] = when {
+                        isBorder -> 0xFF0F172A.toInt()
+                        isPlus -> 0xFFFFFFFF.toInt()
+                        else -> fillArgb
+                    }
+                }
+            }
+            return Frame(w, h, px)
+        }
+
+        val greenIcon = makeSolidIcon(0xFF22C55E.toInt())
+        val redIcon = makeSolidIcon(0xFFEF4444.toInt())
+        val screen = blankScreen(240, 160)
+        // Put RED decoy on left (20, 50) and GREEN target on right (160, 50)
+        stamp(screen, redIcon, 20, 50)
+        stamp(screen, greenIcon, 160, 50)
+
+        val rt = FakeRuntime(
+            frameProvider = { screen },
+            templates = mapOf("ok_green.png" to PreparedTemplate("ok_green.png", greenIcon)),
+            screenWidth = 240,
+            screenHeight = 160
+        )
+        val macro = Macro(
+            loopCount = 1,
+            sourceWidth = 240,
+            sourceHeight = 160,
+            actions = listOf(
+                ImageAction(
+                    imageName = "ok_green.png",
+                    threshold = 0.80f,
+                    matchMode = ImageMatchMode.SHAPE_AND_COLOR,
+                    timeoutMs = 0,
+                    delayAfterMs = 0,
+                    clickOnFound = true
+                )
+            )
+        )
+        MacroRunner(rt).run(macro)
+        assertEquals(1, rt.clicks.size)
+        val (cx, cy, _) = rt.clicks.single()
+        assertTrue("Expected click on GREEN button around X=178 (not RED at X=38), got $cx", kotlin.math.abs(cx - 178) <= 2)
+        assertTrue("Expected click Y around 68, got $cy", kotlin.math.abs(cy - 68) <= 2)
+
+        // Verify .wjm round-trip preserves STRICT and SHAPE_ONLY match modes
+        val strictMacro = Macro(
+            id = "m_match_mode",
+            name = "Match Mode Test",
+            actions = listOf(
+                ImageAction(imageName = "ok_green.png", matchMode = ImageMatchMode.STRICT),
+                BranchRouterAction(
+                    rules = listOf(
+                        BranchRouteRule(
+                            label = "ShapeOnly",
+                            conditionType = BranchConditionType.IMAGE,
+                            imageName = "ok_green.png",
+                            imageMatchMode = ImageMatchMode.SHAPE_ONLY
+                        )
+                    )
+                )
+            )
+        )
+        val out = ByteArrayOutputStream()
+        MacroBundleCodec.writeEncryptedMacroWjm(
+            root = strictMacro,
+            lookupMacro = { null },
+            loadImage = { n -> if (n == "ok_green.png") n to byteArrayOf(1, 2, 3) else null },
+            output = out
+        )
+        val restored = MacroBundleCodec.readEncryptedWjm(out.toByteArray().inputStream()).macros.single()
+        assertEquals(ImageMatchMode.STRICT, (restored.actions[0] as ImageAction).matchMode)
+        assertEquals(ImageMatchMode.SHAPE_ONLY, (restored.actions[1] as BranchRouterAction).rules.single().imageMatchMode)
     }
 }

@@ -96,6 +96,7 @@ import com.example.data.FinishMacroMode
 import com.example.data.GoToBranchAction
 import com.example.data.ImageAction
 import com.example.data.ImageAsset
+import com.example.data.ImageMatchMode
 import com.example.data.JumpAction
 import com.example.data.JumpMode
 import com.example.data.LaunchAppAction
@@ -433,6 +434,33 @@ fun ActionEditorSheet(
                             value = a.threshold,
                             onValueChange = { draft = a.copy(threshold = it) },
                             valueRange = 0.50f..0.99f
+                        )
+                    }
+
+                    // Shape & Color matching accuracy mode
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            "Mode Deteksi (Bentuk & Warna)",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            ImageMatchMode.entries.forEach { mode ->
+                                FilterChip(
+                                    selected = a.matchMode == mode,
+                                    onClick = { draft = a.copy(matchMode = mode) },
+                                    label = { Text(mode.shortLabel, style = MaterialTheme.typography.labelSmall) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                        Text(
+                            a.matchMode.description,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
 

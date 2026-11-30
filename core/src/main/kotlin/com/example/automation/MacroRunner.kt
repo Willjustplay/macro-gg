@@ -34,6 +34,7 @@ import com.example.data.FinishMacroMode
 import com.example.data.GoToBranchAction
 import com.example.data.HumanizerPreset
 import com.example.data.ImageAction
+import com.example.data.ImageMatchMode
 import com.example.data.JumpAction
 import com.example.data.JumpMode
 import com.example.data.LaunchAppAction
@@ -78,6 +79,7 @@ import com.example.vision.MatchResult
 import com.example.vision.MovingObjectTracker
 import com.example.vision.OcrBlock
 import com.example.vision.PreparedTemplate
+import com.example.vision.TemplateMatchMode
 import com.example.vision.TemplateMatcher
 import com.example.vision.TextConditionEvaluator
 import com.example.vision.VisionAiHash
@@ -1842,6 +1844,12 @@ class MacroRunner(
         }
     }
 
+    private fun ImageMatchMode.toVisionMode(): TemplateMatchMode = when (this) {
+        ImageMatchMode.SHAPE_AND_COLOR -> TemplateMatchMode.SHAPE_AND_COLOR
+        ImageMatchMode.STRICT -> TemplateMatchMode.STRICT
+        ImageMatchMode.SHAPE_ONLY -> TemplateMatchMode.SHAPE_ONLY
+    }
+
     private suspend fun executeImageAction(
         action: ImageAction,
         macro: Macro,
@@ -1849,6 +1857,7 @@ class MacroRunner(
         maxDurationMs: Long,
         depth: Int
     ): FlowControl {
+        val visionMatchMode = action.matchMode.toVisionMode()
         val targetNames = action.allTargetImageNames()
         if (targetNames.isEmpty()) {
             runtime.log(LogLevel.WARN, "Deteksi Gambar dilewati: belum ada gambar dipilih.")
@@ -2327,10 +2336,14 @@ class MacroRunner(
                         ) {
                             TemplateMatcher.findWithStats(
                                 frame, cand, action.threshold.toDouble(),
-                                scaledRegion.left, scaledRegion.top, scaledRegion.right, scaledRegion.bottom
+                                scaledRegion.left, scaledRegion.top, scaledRegion.right, scaledRegion.bottom,
+                                matchMode = visionMatchMode
                             )
                         } else {
-                            TemplateMatcher.findWithStats(frame, cand, action.threshold.toDouble())
+                            TemplateMatcher.findWithStats(
+                                frame, cand, action.threshold.toDouble(),
+                                matchMode = visionMatchMode
+                            )
                         }
                         if (outcome.bestScore > bestScore) bestScore = outcome.bestScore
                         val firstHit = outcome.match ?: continue
@@ -2358,10 +2371,14 @@ class MacroRunner(
                             TemplateMatcher.findAll(
                                 frame, cand, action.threshold.toDouble(), maxResults = 24,
                                 regionLeft = scaledRegion.left, regionTop = scaledRegion.top,
-                                regionRight = scaledRegion.right, regionBottom = scaledRegion.bottom
+                                regionRight = scaledRegion.right, regionBottom = scaledRegion.bottom,
+                                matchMode = visionMatchMode
                             )
                         } else {
-                            TemplateMatcher.findAll(frame, cand, action.threshold.toDouble(), maxResults = 24)
+                            TemplateMatcher.findAll(
+                                frame, cand, action.threshold.toDouble(), maxResults = 24,
+                                matchMode = visionMatchMode
+                            )
                         }
                         allHits.firstOrNull()?.let { if (it.score > bestScore) bestScore = it.score }
                         var bannedSkipped = 0
@@ -2413,7 +2430,8 @@ class MacroRunner(
                                 regionTop = rTop,
                                 regionRight = rRight,
                                 regionBottom = rBottom,
-                                skipScales = triedUniformScales
+                                skipScales = triedUniformScales,
+                                matchMode = visionMatchMode
                             )
                             if (ms.bestScore > bestScore) bestScore = ms.bestScore
                             val firstMsHit = ms.match
@@ -2440,7 +2458,8 @@ class MacroRunner(
                                             regionLeft = rLeft,
                                             regionTop = rTop,
                                             regionRight = rRight,
-                                            regionBottom = rBottom
+                                            regionBottom = rBottom,
+                                            matchMode = visionMatchMode
                                         )
                                         var loopBanned = 0
                                         for (hit in allMsHits) {
@@ -2522,7 +2541,7 @@ class MacroRunner(
             for ((targetIdx, target) in scanTargets.withIndex()) {
                 val tpl = target.template
                 val rawCands = if (rRight - rLeft >= tpl.width && rBottom - rTop >= tpl.height) {
-                    TemplateMatcher.findAll(
+                    TemplateMatcher.findAllRawNcc(
                         frame = aiFrame,
                         template = tpl,
                         threshold = minCandScore,
@@ -2725,10 +2744,14 @@ class MacroRunner(
                                 TemplateMatcher.findAll(
                                     freshFrame, candTpl, action.threshold.toDouble(), maxResults = 24,
                                     regionLeft = sr.left, regionTop = sr.top,
-                                    regionRight = sr.right, regionBottom = sr.bottom
+                                    regionRight = sr.right, regionBottom = sr.bottom,
+                                    matchMode = visionMatchMode
                                 )
                             } else {
-                                TemplateMatcher.findAll(freshFrame, candTpl, action.threshold.toDouble(), maxResults = 24)
+                                TemplateMatcher.findAll(
+                                    freshFrame, candTpl, action.threshold.toDouble(), maxResults = 24,
+                                    matchMode = visionMatchMode
+                                )
                             }
                             val safe = altHits.firstOrNull { h ->
                                 val hcx = h.centerX + fOx
@@ -2926,6 +2949,7 @@ class MacroRunner(
                         val tpl = loadedTemplates[rule.imageName] ?: continue
                         val f = frame ?: continue
                         if (globalBlockAll && rule.clickOnFound) continue
+                        val ruleMatchMode = rule.imageMatchMode.toVisionMode()
                         val scaledRegion = rule.region?.let { frameTransform.scaleRegion(it) }
                         val avoidBanned = globalGuard != null && globalGuard.bannedMode == BannedImageMode.AVOID_MATCH_AREA
                         var hit: MatchResult? = null
@@ -2938,10 +2962,14 @@ class MacroRunner(
                             ) {
                                 TemplateMatcher.findWithStats(
                                     f, cand, rule.threshold.toDouble(),
-                                    scaledRegion.left, scaledRegion.top, scaledRegion.right, scaledRegion.bottom
+                                    scaledRegion.left, scaledRegion.top, scaledRegion.right, scaledRegion.bottom,
+                                    matchMode = ruleMatchMode
                                 ).match
                             } else {
-                                TemplateMatcher.findWithStats(f, cand, rule.threshold.toDouble()).match
+                                TemplateMatcher.findWithStats(
+                                    f, cand, rule.threshold.toDouble(),
+                                    matchMode = ruleMatchMode
+                                ).match
                             }
                             if (firstHit != null) {
                                 if (!avoidBanned) {
@@ -2966,10 +2994,14 @@ class MacroRunner(
                                     TemplateMatcher.findAll(
                                         f, cand, rule.threshold.toDouble(), maxResults = 24,
                                         regionLeft = scaledRegion.left, regionTop = scaledRegion.top,
-                                        regionRight = scaledRegion.right, regionBottom = scaledRegion.bottom
+                                        regionRight = scaledRegion.right, regionBottom = scaledRegion.bottom,
+                                        matchMode = ruleMatchMode
                                     )
                                 } else {
-                                    TemplateMatcher.findAll(f, cand, rule.threshold.toDouble(), maxResults = 24)
+                                    TemplateMatcher.findAll(
+                                        f, cand, rule.threshold.toDouble(), maxResults = 24,
+                                        matchMode = ruleMatchMode
+                                    )
                                 }
                                 val safeHit = allHits.firstOrNull { m ->
                                     findMatchOrClickBannedZone(m, m.centerX, m.centerY, zones) == null &&
@@ -2987,7 +3019,10 @@ class MacroRunner(
                             val rT = scaledRegion?.top ?: 0
                             val rR = scaledRegion?.right ?: f.width
                             val rB = scaledRegion?.bottom ?: f.height
-                            val ms = TemplateMatcher.findMultiScale(f, tpl, rule.threshold.toDouble(), rL, rT, rR, rB)
+                            val ms = TemplateMatcher.findMultiScale(
+                                f, tpl, rule.threshold.toDouble(), rL, rT, rR, rB,
+                                matchMode = ruleMatchMode
+                            )
                             val msHit = ms.match
                             if (msHit != null) {
                                 if (!avoidBanned) {
@@ -3004,7 +3039,8 @@ class MacroRunner(
                                     if (scaledCand.width <= (rR - rL) && scaledCand.height <= (rB - rT)) {
                                         val safe = TemplateMatcher.findAll(
                                             f, scaledCand, rule.threshold.toDouble(), maxResults = 24,
-                                            regionLeft = rL, regionTop = rT, regionRight = rR, regionBottom = rB
+                                            regionLeft = rL, regionTop = rT, regionRight = rR, regionBottom = rB,
+                                            matchMode = ruleMatchMode
                                         ).firstOrNull { m ->
                                             findMatchOrClickBannedZone(m, m.centerX, m.centerY, zones) == null &&
                                                 isMatchOrClickBannedByGlobalColors(globalGuard, f, m, m.centerX, m.centerY) == null
@@ -3386,6 +3422,11 @@ class MacroRunner(
                     discoveredMacroScale[macroKey]?.let { addScale(it, it) }
                 }
 
+                val trackMatchMode = if (action.useColorMatch && !action.ignoreBackgroundEdges) {
+                    TemplateMatchMode.SHAPE_AND_COLOR
+                } else {
+                    TemplateMatchMode.SHAPE_ONLY
+                }
                 for ((sx, sy) in fastScales) {
                     val cand = v.template.scaled(sx, sy)
                     if (cand.width > (rRight - rLeft) || cand.height > (rBottom - rTop)) continue
@@ -3394,13 +3435,15 @@ class MacroRunner(
                         val allHits = TemplateMatcher.findAll(
                             frame, cand, effThreshold, maxResults = 32,
                             regionLeft = rLeft, regionTop = rTop,
-                            regionRight = rRight, regionBottom = rBottom
+                            regionRight = rRight, regionBottom = rBottom,
+                            matchMode = trackMatchMode
                         )
                         allHits.firstOrNull()?.let { recordBest(it.score) }
                         matched = allHits.firstOrNull { isSafeCandidate(it) && verifyCandidateColorAndMotion(frame, it, v.colorSig, motion) }
                     } else {
                         val outcome = TemplateMatcher.findWithStats(
-                            frame, cand, effThreshold, rLeft, rTop, rRight, rBottom
+                            frame, cand, effThreshold, rLeft, rTop, rRight, rBottom,
+                            matchMode = trackMatchMode
                         )
                         recordBest(outcome.bestScore)
                         matched = outcome.match?.takeIf { verifyCandidateColorAndMotion(frame, it, v.colorSig, motion) }
@@ -3422,6 +3465,11 @@ class MacroRunner(
             }
 
             if (allowMultiScale && macroRef.autoScaleResolution) {
+                val trackMatchMode = if (action.useColorMatch && !action.ignoreBackgroundEdges) {
+                    TemplateMatchMode.SHAPE_AND_COLOR
+                } else {
+                    TemplateMatchMode.SHAPE_ONLY
+                }
                 val nowMs = runtime.nowMs()
                 val msCooldown = if (discoveredMacroScale.containsKey(macroKey)) 800L else 450L
                 if (multiScaleCount == 0 || nowMs - lastMultiScaleMs >= msCooldown) {
@@ -3439,7 +3487,8 @@ class MacroRunner(
                             regionLeft = rLeft,
                             regionTop = rTop,
                             regionRight = rRight,
-                            regionBottom = rBottom
+                            regionBottom = rBottom,
+                            matchMode = trackMatchMode
                         )
                         recordBest(ms.bestScore)
                         var matched = ms.match?.takeIf {
@@ -3451,7 +3500,8 @@ class MacroRunner(
                                 matched = TemplateMatcher.findAll(
                                     frame, scaledCand, effThreshold, maxResults = 32,
                                     regionLeft = rLeft, regionTop = rTop,
-                                    regionRight = rRight, regionBottom = rBottom
+                                    regionRight = rRight, regionBottom = rBottom,
+                                    matchMode = trackMatchMode
                                 ).firstOrNull {
                                     isSafeCandidate(it) && verifyCandidateColorAndMotion(frame, it, v.colorSig, motion)
                                 }

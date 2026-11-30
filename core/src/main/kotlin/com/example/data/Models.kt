@@ -135,6 +135,26 @@ enum class HumanizerPreset(val label: String, val shortLabel: String, val descri
     )
 }
 
+/** Shape & color verification mode for [ImageAction] and image-based [BranchRouteRule]. */
+@Serializable
+enum class ImageMatchMode(val label: String, val shortLabel: String, val description: String) {
+    SHAPE_AND_COLOR(
+        "Bentuk + Warna (Akurat)",
+        "Bentuk+Warna",
+        "Mencocokkan bentuk tepi & warna asli gambar sekaligus. Menolak tombol beda warna atau abu-abu non-aktif."
+    ),
+    STRICT(
+        "Presisi Tinggi (Ketat)",
+        "Ketat",
+        "Verifikasi bentuk & gradasi warna sangat ketat untuk ikon/angka mirip atau perbedaan warna tipis."
+    ),
+    SHAPE_ONLY(
+        "Bentuk Saja (Bebas Warna)",
+        "Bentuk Saja",
+        "Hanya mencocokkan bentuk & garis tepi, mengabaikan perubahan warna atau efek pencahayaan."
+    )
+}
+
 /** Operation performed by [VariableAction] without writing code/Lua. */
 @Serializable
 enum class VariableOperation(val label: String, val shortLabel: String) {
@@ -553,8 +573,10 @@ data class ImageAction(
      * - false: strictly scan ONLY the single randomly chosen image for this execution.
      */
     val randomFallbackToOthers: Boolean = true,
-    /** Similarity 0.5..1.0 (normalized cross-correlation). */
+    /** Similarity 0.5..1.0 (shape + color verified similarity). */
     val threshold: Float = 0.80f,
+    /** Verification mode controlling shape/edge and RGB color fidelity (defaults to SHAPE_AND_COLOR). */
+    val matchMode: ImageMatchMode = ImageMatchMode.SHAPE_AND_COLOR,
     /** Keep searching up to this long. 0 = check only once. */
     val timeoutMs: Long = 3000,
     /** Restrict search area. null = whole screen. */
@@ -959,6 +981,8 @@ data class BranchRouteRule(
     /** Template filename when [conditionType] == IMAGE. */
     val imageName: String = "",
     val threshold: Float = 0.80f,
+    /** Verification mode controlling shape & color matching when [conditionType] == IMAGE. */
+    val imageMatchMode: ImageMatchMode = ImageMatchMode.SHAPE_AND_COLOR,
     /** Tap matched target automatically when this rule matches. */
     val clickOnFound: Boolean = false,
     /** Expected text when [conditionType] == TEXT and text compare mode. */

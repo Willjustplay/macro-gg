@@ -42,6 +42,7 @@ import com.example.data.GoToBranchAction
 import com.example.data.ImageAction
 import com.example.data.JumpAction
 import com.example.data.JumpMode
+import com.example.data.ImageMatchMode
 import com.example.data.LaunchAppAction
 import com.example.data.LocalStore
 import com.example.data.LongPressAction
@@ -2684,6 +2685,7 @@ class OverlayMacroSettingsView(
                 val probWeights = action.imageProbabilities.toMutableMap()
                 var randomFallback = action.randomFallbackToOthers
                 var threshold = action.threshold
+                var matchMode = action.matchMode
                 var foundMode = action.foundMode
                 var notFoundMode = action.notFound
                 var bannedMode = action.bannedMode
@@ -2899,6 +2901,45 @@ class OverlayMacroSettingsView(
                 })
                 bodyContainer.addView(thrRow)
 
+                // Shape & Color matching mode selector
+                bodyContainer.addView(TextView(context).apply {
+                    text = "Mode Deteksi (Bentuk & Warna):"
+                    setTextColor(Color.parseColor("#CBD5E1"))
+                    textSize = 11f
+                    setPadding(0, dp(2), 0, dp(3))
+                })
+                val matchModeRow = LinearLayout(context).apply {
+                    orientation = HORIZONTAL
+                    layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(3) }
+                }
+                val matchModeDesc = TextView(context).apply {
+                    text = matchMode.description
+                    setTextColor(Color.parseColor("#94A3B8"))
+                    textSize = 10f
+                    setPadding(0, 0, 0, dp(6))
+                }
+                val matchModeBtns = LinkedHashMap<ImageMatchMode, TextView>()
+                ImageMatchMode.entries.forEachIndexed { idx, mode ->
+                    val btn = makeBtn(mode.shortLabel, if (mode == matchMode) "#0891B2" else "#1E293B", marginEndDp = 0) {
+                        matchMode = mode
+                        matchModeDesc.text = mode.description
+                        matchModeBtns.forEach { (m, tv) ->
+                            (tv.background as? GradientDrawable)?.setColor(
+                                Color.parseColor(if (m == matchMode) "#0891B2" else "#1E293B")
+                            )
+                        }
+                    }
+                    matchModeBtns[mode] = btn
+                    matchModeRow.addView(
+                        btn,
+                        LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+                            if (idx < ImageMatchMode.entries.lastIndex) marginEnd = dp(4)
+                        }
+                    )
+                }
+                bodyContainer.addView(matchModeRow)
+                bodyContainer.addView(matchModeDesc)
+
                 val timeoutF = addNumberRow(bodyContainer, "Batas waktu cari (ms)", action.timeoutMs.toString())
                 val delayF = addNumberRow(bodyContainer, "Jeda sesudah (ms)", action.delayAfterMs.toString())
 
@@ -3032,6 +3073,7 @@ class OverlayMacroSettingsView(
                             imageProbabilities = cleanProbs,
                             randomFallbackToOthers = randomFallback,
                             threshold = threshold,
+                            matchMode = matchMode,
                             timeoutMs = (timeoutF.text.toString().toLongOrNull() ?: imgCur.timeoutMs).coerceAtLeast(0L),
                             delayAfterMs = (delayF.text.toString().toLongOrNull() ?: imgCur.delayAfterMs).coerceAtLeast(0L),
                             clickOnFound = clickCheck.isChecked,

@@ -11,6 +11,37 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
+/**
+ * Controls how strictly [TemplateMatcher] verifies image shape (edges/contours) and image color (RGB/chromaticity).
+ */
+enum class TemplateMatchMode {
+    /**
+     * Default balanced mode: verifies BOTH fine shape/edge contours AND true chromatic RGB color fidelity.
+     * Rejects wrong-color decoys (e.g. red vs green button, grayed-out disabled button, dimmed cooldown)
+     * and wrong-shape decoys while tolerating normal ±15-22 brightness shifts & multi-scale resampling.
+     */
+    SHAPE_AND_COLOR,
+
+    /**
+     * Strict precision mode: tighter shape-edge alignment, tighter RGB/chroma tolerance, and stricter
+     * luminance/contrast verification (distinguishes subtle color shades & minor glyph/icon differences).
+     */
+    STRICT,
+
+    /**
+     * Shape-only mode: verifies grayscale intensity + Sobel edge/gradient structure while ignoring
+     * color hue/tint shifts (ideal when icons are dynamically recolored by lighting or team tints).
+     */
+    SHAPE_ONLY
+}
+
+/** Single-channel projection used during coarse-to-fine NCC search (auto-selects opponent chroma on isoluminant icons). */
+internal enum class SearchChannel {
+    LUMA,
+    OPPONENT_RG,
+    OPPONENT_YB
+}
+
 /** Immutable ARGB pixel buffer (row-major). Pure Kotlin so it can be unit-tested on the JVM. */
 class Frame(val width: Int, val height: Int, val pixels: IntArray) {
     init {
@@ -26,20 +57,31 @@ class Frame(val width: Int, val height: Int, val pixels: IntArray) {
      * Caches downsampled grayscale projections per (region, factor) on this [Frame] so checking
      * multiple templates or scale probes on the same screenshot avoids redundant full-screen downsampling.
      */
-    fun cachedDownsampledGray(left: Int, top: Int, w: Int, h: Int, factor: Int): GrayImage {
+    fun cachedDownsampledGray(left: Int, top: Int, w: Int, h: Int, factor: Int): GrayImage =
+        cachedDownsampledChannel(left, top, w, h, factor, SearchChannel.LUMA)
+
+    internal fun cachedDownsampledChannel(
+        left: Int,
+        top: Int,
+        w: Int,
+        h: Int,
+        factor: Int,
+        channel: SearchChannel
+    ): GrayImage {
         val map = coarseCache ?: synchronized(this) {
             coarseCache ?: ConcurrentHashMap<String, GrayImage>(4).also { coarseCache = it }
         }
-        val key = "$left,$top,$w,$h,$factor"
+        val prefix = if (channel == SearchChannel.LUMA) "$left,$top,$w,$h" else "${channel.ordinal}:$left,$top,$w,$h"
+        val key = "$prefix,$factor"
         map[key]?.let { return it }
         val computed = when {
-            factor == 8 -> map["$left,$top,$w,$h,4"]?.downsample(2)
-                ?: GrayImage.fromFrameDownsampled(this, left, top, w, h, factor)
-            factor == 4 -> map["$left,$top,$w,$h,2"]?.downsample(2)
-                ?: GrayImage.fromFrameDownsampled(this, left, top, w, h, factor)
-            else -> GrayImage.fromFrameDownsampled(this, left, top, w, h, factor)
+            factor == 8 -> map["$prefix,4"]?.downsample(2)
+                ?: GrayImage.fromFrameChannelDownsampled(this, left, top, w, h, factor, channel)
+            factor == 4 -> map["$prefix,2"]?.downsample(2)
+                ?: GrayImage.fromFrameChannelDownsampled(this, left, top, w, h, factor, channel)
+            else -> GrayImage.fromFrameChannelDownsampled(this, left, top, w, h, factor, channel)
         }
-        if (map.size < 16) {
+        if (map.size < 24) {
             map.putIfAbsent(key, computed)
         }
         return computed
@@ -60,6 +102,63 @@ class Frame(val width: Int, val height: Int, val pixels: IntArray) {
             System.arraycopy(pixels, (t + row) * width + l, out, row * cw, cw)
         }
         return Frame(cw, ch, out)
+    }
+
+    /** Center-aligned bilinear RGB resize preserving color fidelity for scaled template variants. */
+    fun resizeBilinear(newWidth: Int, newHeight: Int): Frame {
+        val nw = newWidth.coerceAtLeast(1)
+        val nh = newHeight.coerceAtLeast(1)
+        if (nw == width && nh == height) return this
+        val out = IntArray(nw * nh)
+        val xRatio = width.toFloat() / nw.toFloat()
+        val yRatio = height.toFloat() / nh.toFloat()
+        val maxSrcX = (width - 1).toFloat()
+        val maxSrcY = (height - 1).toFloat()
+        for (y in 0 until nh) {
+            val srcY = ((y + 0.5f) * yRatio - 0.5f).coerceIn(0f, maxSrcY)
+            val y0 = srcY.toInt()
+            val y1 = min(y0 + 1, height - 1)
+            val wy = srcY - y0
+            val iwy = 1f - wy
+            val row0 = y0 * width
+            val row1 = y1 * width
+            val dstRow = y * nw
+            for (x in 0 until nw) {
+                val srcX = ((x + 0.5f) * xRatio - 0.5f).coerceIn(0f, maxSrcX)
+                val x0 = srcX.toInt()
+                val x1 = min(x0 + 1, width - 1)
+                val wx = srcX - x0
+                val iwx = 1f - wx
+                val w00 = iwx * iwy
+                val w10 = wx * iwy
+                val w01 = iwx * wy
+                val w11 = wx * wy
+                val p00 = pixels[row0 + x0]
+                val p10 = pixels[row0 + x1]
+                val p01 = pixels[row1 + x0]
+                val p11 = pixels[row1 + x1]
+                val r = (((p00 shr 16) and 0xFF) * w00 + ((p10 shr 16) and 0xFF) * w10 +
+                    ((p01 shr 16) and 0xFF) * w01 + ((p11 shr 16) and 0xFF) * w11).roundToInt().coerceIn(0, 255)
+                val g = (((p00 shr 8) and 0xFF) * w00 + ((p10 shr 8) and 0xFF) * w10 +
+                    ((p01 shr 8) and 0xFF) * w01 + ((p11 shr 8) and 0xFF) * w11).roundToInt().coerceIn(0, 255)
+                val b = ((p00 and 0xFF) * w00 + (p10 and 0xFF) * w10 +
+                    (p01 and 0xFF) * w01 + (p11 and 0xFF) * w11).roundToInt().coerceIn(0, 255)
+                out[dstRow + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            }
+        }
+        return Frame(nw, nh, out)
+    }
+
+    /** Horizontally mirrored copy preserving RGB color channels for flipped templates. */
+    fun flipHorizontal(): Frame {
+        val out = IntArray(width * height)
+        for (y in 0 until height) {
+            val rowOff = y * width
+            for (x in 0 until width) {
+                out[rowOff + x] = pixels[rowOff + (width - 1 - x)]
+            }
+        }
+        return Frame(width, height, out)
     }
 }
 
@@ -90,17 +189,55 @@ class GrayImage(val width: Int, val height: Int, val data: FloatArray) {
     operator fun get(x: Int, y: Int): Float = data[y * width + x]
 
     companion object {
-        fun fromFrame(frame: Frame, left: Int = 0, top: Int = 0, w: Int = frame.width, h: Int = frame.height): GrayImage {
+        fun fromFrame(frame: Frame, left: Int = 0, top: Int = 0, w: Int = frame.width, h: Int = frame.height): GrayImage =
+            fromFrameChannel(frame, left, top, w, h, SearchChannel.LUMA)
+
+        internal fun fromFrameChannel(
+            frame: Frame,
+            left: Int = 0,
+            top: Int = 0,
+            w: Int = frame.width,
+            h: Int = frame.height,
+            channel: SearchChannel
+        ): GrayImage {
             val out = FloatArray(w * h)
             val src = frame.pixels
             val fw = frame.width
-            for (y in 0 until h) {
-                var si = (top + y) * fw + left
-                var di = y * w
-                for (x in 0 until w) {
-                    val p = src[si++]
-                    // ITU-R BT.601 luma
-                    out[di++] = (((p shr 16) and 0xFF) * 299 + ((p shr 8) and 0xFF) * 587 + (p and 0xFF) * 114) / 1000f
+            when (channel) {
+                SearchChannel.LUMA -> {
+                    for (y in 0 until h) {
+                        var si = (top + y) * fw + left
+                        var di = y * w
+                        for (x in 0 until w) {
+                            val p = src[si++]
+                            out[di++] = (((p shr 16) and 0xFF) * 299 + ((p shr 8) and 0xFF) * 587 + (p and 0xFF) * 114) / 1000f
+                        }
+                    }
+                }
+                SearchChannel.OPPONENT_RG -> {
+                    for (y in 0 until h) {
+                        var si = (top + y) * fw + left
+                        var di = y * w
+                        for (x in 0 until w) {
+                            val p = src[si++]
+                            val r = (p shr 16) and 0xFF
+                            val g = (p shr 8) and 0xFF
+                            out[di++] = (r - g) * 0.5f + 127.5f
+                        }
+                    }
+                }
+                SearchChannel.OPPONENT_YB -> {
+                    for (y in 0 until h) {
+                        var si = (top + y) * fw + left
+                        var di = y * w
+                        for (x in 0 until w) {
+                            val p = src[si++]
+                            val r = (p shr 16) and 0xFF
+                            val g = (p shr 8) and 0xFF
+                            val b = p and 0xFF
+                            out[di++] = ((r + g) * 0.5f - b) * 0.5f + 127.5f
+                        }
+                    }
                 }
             }
             return GrayImage(w, h, out)
@@ -117,28 +254,81 @@ class GrayImage(val width: Int, val height: Int, val data: FloatArray) {
             w: Int,
             h: Int,
             factor: Int
+        ): GrayImage = fromFrameChannelDownsampled(frame, left, top, w, h, factor, SearchChannel.LUMA)
+
+        internal fun fromFrameChannelDownsampled(
+            frame: Frame,
+            left: Int,
+            top: Int,
+            w: Int,
+            h: Int,
+            factor: Int,
+            channel: SearchChannel
         ): GrayImage {
-            if (factor <= 1) return fromFrame(frame, left, top, w, h)
+            if (factor <= 1) return fromFrameChannel(frame, left, top, w, h, channel)
             val nw = max(1, w / factor)
             val nh = max(1, h / factor)
             val out = FloatArray(nw * nh)
             val src = frame.pixels
             val fw = frame.width
-            val inv = 1f / (1000f * factor * factor)
-            for (y in 0 until nh) {
-                val baseY = top + y * factor
-                val rowOut = y * nw
-                for (x in 0 until nw) {
-                    val baseX = left + x * factor
-                    var sum = 0
-                    for (dy in 0 until factor) {
-                        var si = (baseY + dy) * fw + baseX
-                        for (dx in 0 until factor) {
-                            val p = src[si++]
-                            sum += ((p shr 16) and 0xFF) * 299 + ((p shr 8) and 0xFF) * 587 + (p and 0xFF) * 114
+            val area = (factor * factor).toFloat()
+            when (channel) {
+                SearchChannel.LUMA -> {
+                    val inv = 1f / (1000f * area)
+                    for (y in 0 until nh) {
+                        val baseY = top + y * factor
+                        val rowOut = y * nw
+                        for (x in 0 until nw) {
+                            val baseX = left + x * factor
+                            var sum = 0
+                            for (dy in 0 until factor) {
+                                var si = (baseY + dy) * fw + baseX
+                                for (dx in 0 until factor) {
+                                    val p = src[si++]
+                                    sum += ((p shr 16) and 0xFF) * 299 + ((p shr 8) and 0xFF) * 587 + (p and 0xFF) * 114
+                                }
+                            }
+                            out[rowOut + x] = sum * inv
                         }
                     }
-                    out[rowOut + x] = sum * inv
+                }
+                SearchChannel.OPPONENT_RG -> {
+                    val inv = 0.5f / area
+                    for (y in 0 until nh) {
+                        val baseY = top + y * factor
+                        val rowOut = y * nw
+                        for (x in 0 until nw) {
+                            val baseX = left + x * factor
+                            var sum = 0
+                            for (dy in 0 until factor) {
+                                var si = (baseY + dy) * fw + baseX
+                                for (dx in 0 until factor) {
+                                    val p = src[si++]
+                                    sum += ((p shr 16) and 0xFF) - ((p shr 8) and 0xFF)
+                                }
+                            }
+                            out[rowOut + x] = sum * inv + 127.5f
+                        }
+                    }
+                }
+                SearchChannel.OPPONENT_YB -> {
+                    val inv = 0.25f / area
+                    for (y in 0 until nh) {
+                        val baseY = top + y * factor
+                        val rowOut = y * nw
+                        for (x in 0 until nw) {
+                            val baseX = left + x * factor
+                            var sum = 0
+                            for (dy in 0 until factor) {
+                                var si = (baseY + dy) * fw + baseX
+                                for (dx in 0 until factor) {
+                                    val p = src[si++]
+                                    sum += ((p shr 16) and 0xFF) + ((p shr 8) and 0xFF) - 2 * (p and 0xFF)
+                                }
+                            }
+                            out[rowOut + x] = sum * inv + 127.5f
+                        }
+                    }
                 }
             }
             return GrayImage(nw, nh, out)
@@ -245,6 +435,246 @@ data class MultiScaleOutcome(
     val bestScale: Double
 )
 
+/**
+ * Lazily precomputed compact shape (3×3 Sobel oriented gradients) + spatial RGB/opponent-chroma
+ * signature cached once per [PreparedTemplate] for sub-millisecond full-resolution verification.
+ */
+internal class ShapeColorProfile(gray: GrayImage, colorFrame: Frame?) {
+    val width: Int = gray.width
+    val height: Int = gray.height
+    val hasColor: Boolean = colorFrame != null && colorFrame.width == width && colorFrame.height == height
+
+    /** Box-averaging stride keeping verification grid <= ~56px on the longest side (~0.02-0.04ms per candidate). */
+    val stride: Int = run {
+        val longest = max(width, height)
+        when {
+            longest <= 52 -> 1
+            longest <= 112 -> 2
+            longest <= 168 -> 3
+            else -> 4
+        }
+    }
+    val pw: Int = if (stride == 1) width else max(1, width / stride)
+    val ph: Int = if (stride == 1) height else max(1, height / stride)
+    val n: Int = pw * ph
+
+    val tLuma = FloatArray(n)
+    val tR: FloatArray? = if (hasColor) FloatArray(n) else null
+    val tG: FloatArray? = if (hasColor) FloatArray(n) else null
+    val tB: FloatArray? = if (hasColor) FloatArray(n) else null
+    val tRg: FloatArray? = if (hasColor) FloatArray(n) else null
+    val tYb: FloatArray? = if (hasColor) FloatArray(n) else null
+    val tChromaMag: FloatArray? = if (hasColor) FloatArray(n) else null
+
+    val lumaStd: Double
+    val preferredColorChannel: SearchChannel
+
+    // 3×3 Sobel gradients on inner (pw-2) × (ph-2) grid
+    val gradW: Int = max(0, pw - 2)
+    val gradH: Int = max(0, ph - 2)
+    val gradCount: Int = gradW * gradH
+    val tGrayGx = FloatArray(gradCount)
+    val tGrayGy = FloatArray(gradCount)
+    val tGrayGradEnergy: Double
+
+    // 6-channel RGB 3×3 Sobel gradients (Rx, Ry, Gx, Gy, Bx, By) when colorFrame is present
+    val tRgbGrad: FloatArray? = if (hasColor && gradCount > 0) FloatArray(gradCount * 6) else null
+    val tRgbGradEnergy: Double
+
+    /** 3×3 cell average (R, G, B) = 27 floats for 5µs color-aware coarse peak pre-ranking. */
+    val coarseCellsRgb: FloatArray? = if (hasColor) FloatArray(27) else null
+
+    init {
+        val invArea = 1f / (stride * stride)
+        var lSum = 0.0
+        var lSq = 0.0
+        var rgSum = 0.0
+        var rgSq = 0.0
+        var ybSum = 0.0
+        var ybSq = 0.0
+
+        if (hasColor && colorFrame != null) {
+            val px = colorFrame.pixels
+            val tr = tR!!
+            val tg = tG!!
+            val tb = tB!!
+            val trg = tRg!!
+            val tyb = tYb!!
+            val tcm = tChromaMag!!
+            for (gy in 0 until ph) {
+                val baseY = gy * stride
+                val dstRow = gy * pw
+                for (gx in 0 until pw) {
+                    val baseX = gx * stride
+                    val r: Float
+                    val g: Float
+                    val b: Float
+                    if (stride == 1) {
+                        val p = px[baseY * width + baseX]
+                        r = ((p shr 16) and 0xFF).toFloat()
+                        g = ((p shr 8) and 0xFF).toFloat()
+                        b = (p and 0xFF).toFloat()
+                    } else {
+                        var sr = 0
+                        var sg = 0
+                        var sb = 0
+                        for (dy in 0 until stride) {
+                            var si = (baseY + dy) * width + baseX
+                            for (dx in 0 until stride) {
+                                val p = px[si++]
+                                sr += (p shr 16) and 0xFF
+                                sg += (p shr 8) and 0xFF
+                                sb += p and 0xFF
+                            }
+                        }
+                        r = sr * invArea
+                        g = sg * invArea
+                        b = sb * invArea
+                    }
+                    val idx = dstRow + gx
+                    tr[idx] = r
+                    tg[idx] = g
+                    tb[idx] = b
+                    val lum = (r * 0.299f + g * 0.587f + b * 0.114f)
+                    tLuma[idx] = lum
+                    val rg = r - g
+                    val yb = 0.5f * (r + g) - b
+                    trg[idx] = rg
+                    tyb[idx] = yb
+                    tcm[idx] = sqrt(rg * rg + yb * yb)
+
+                    lSum += lum; lSq += lum * lum
+                    rgSum += rg; rgSq += rg * rg
+                    ybSum += yb; ybSq += yb * yb
+                }
+            }
+            // Build 3×3 spatial color cells over the compact grid
+            val cells = coarseCellsRgb!!
+            for (cy in 0 until 3) {
+                val y0 = (cy * ph) / 3
+                val y1 = max(y0 + 1, ((cy + 1) * ph) / 3).coerceAtMost(ph)
+                for (cx in 0 until 3) {
+                    val x0 = (cx * pw) / 3
+                    val x1 = max(x0 + 1, ((cx + 1) * pw) / 3).coerceAtMost(pw)
+                    var sr = 0f
+                    var sg = 0f
+                    var sb = 0f
+                    var cnt = 0
+                    for (yy in y0 until y1) {
+                        val ro = yy * pw
+                        for (xx in x0 until x1) {
+                            val idx = ro + xx
+                            sr += tr[idx]
+                            sg += tg[idx]
+                            sb += tb[idx]
+                            cnt++
+                        }
+                    }
+                    val cIdx = (cy * 3 + cx) * 3
+                    if (cnt > 0) {
+                        cells[cIdx] = sr / cnt
+                        cells[cIdx + 1] = sg / cnt
+                        cells[cIdx + 2] = sb / cnt
+                    }
+                }
+            }
+        } else {
+            val gData = gray.data
+            for (gy in 0 until ph) {
+                val baseY = gy * stride
+                val dstRow = gy * pw
+                for (gx in 0 until pw) {
+                    val baseX = gx * stride
+                    val lum = if (stride == 1) {
+                        gData[baseY * width + baseX]
+                    } else {
+                        var s = 0f
+                        for (dy in 0 until stride) {
+                            var si = (baseY + dy) * width + baseX
+                            for (dx in 0 until stride) s += gData[si++]
+                        }
+                        s * invArea
+                    }
+                    tLuma[dstRow + gx] = lum
+                    lSum += lum; lSq += lum * lum
+                }
+            }
+        }
+
+        val invN = 1.0 / n.coerceAtLeast(1)
+        val lMean = lSum * invN
+        lumaStd = sqrt((lSq * invN - lMean * lMean).coerceAtLeast(0.0))
+
+        preferredColorChannel = if (hasColor) {
+            val rgMean = rgSum * invN
+            val ybMean = ybSum * invN
+            val rgStd = sqrt((rgSq * invN - rgMean * rgMean).coerceAtLeast(0.0))
+            val ybStd = sqrt((ybSq * invN - ybMean * ybMean).coerceAtLeast(0.0))
+            val bestChromaStd = max(rgStd, ybStd)
+            if (lumaStd < 12.0 && bestChromaStd >= max(16.0, lumaStd * 1.6)) {
+                if (rgStd >= ybStd) SearchChannel.OPPONENT_RG else SearchChannel.OPPONENT_YB
+            } else {
+                SearchChannel.LUMA
+            }
+        } else {
+            SearchChannel.LUMA
+        }
+
+        // Precompute 3×3 Sobel gradients on luma (for SHAPE_ONLY) and RGB (for SHAPE_AND_COLOR / STRICT)
+        var gEnergy = 0.0
+        var rgbEnergy = 0.0
+        if (gradCount > 0) {
+            val rgbOut = tRgbGrad
+            val tr = tR
+            val tg = tG
+            val tb = tB
+            var gi = 0
+            for (y in 1 until ph - 1) {
+                val rPrev = (y - 1) * pw
+                val rCurr = y * pw
+                val rNext = (y + 1) * pw
+                for (x in 1 until pw - 1) {
+                    val lgx = (tLuma[rPrev + x + 1] + 2f * tLuma[rCurr + x + 1] + tLuma[rNext + x + 1]) -
+                        (tLuma[rPrev + x - 1] + 2f * tLuma[rCurr + x - 1] + tLuma[rNext + x - 1])
+                    val lgy = (tLuma[rNext + x - 1] + 2f * tLuma[rNext + x] + tLuma[rNext + x + 1]) -
+                        (tLuma[rPrev + x - 1] + 2f * tLuma[rPrev + x] + tLuma[rPrev + x + 1])
+                    tGrayGx[gi] = lgx
+                    tGrayGy[gi] = lgy
+                    gEnergy += lgx.toDouble() * lgx + lgy.toDouble() * lgy
+
+                    if (rgbOut != null && tr != null && tg != null && tb != null) {
+                        val rx = (tr[rPrev + x + 1] + 2f * tr[rCurr + x + 1] + tr[rNext + x + 1]) -
+                            (tr[rPrev + x - 1] + 2f * tr[rCurr + x - 1] + tr[rNext + x - 1])
+                        val ry = (tr[rNext + x - 1] + 2f * tr[rNext + x] + tr[rNext + x + 1]) -
+                            (tr[rPrev + x - 1] + 2f * tr[rPrev + x] + tr[rPrev + x + 1])
+                        val gxVal = (tg[rPrev + x + 1] + 2f * tg[rCurr + x + 1] + tg[rNext + x + 1]) -
+                            (tg[rPrev + x - 1] + 2f * tg[rCurr + x - 1] + tg[rNext + x - 1])
+                        val gyVal = (tg[rNext + x - 1] + 2f * tg[rNext + x] + tg[rNext + x + 1]) -
+                            (tg[rPrev + x - 1] + 2f * tg[rPrev + x] + tg[rPrev + x + 1])
+                        val bx = (tb[rPrev + x + 1] + 2f * tb[rCurr + x + 1] + tb[rNext + x + 1]) -
+                            (tb[rPrev + x - 1] + 2f * tb[rCurr + x - 1] + tb[rNext + x - 1])
+                        val by = (tb[rNext + x - 1] + 2f * tb[rNext + x] + tb[rNext + x + 1]) -
+                            (tb[rPrev + x - 1] + 2f * tb[rPrev + x] + tb[rPrev + x + 1])
+                        val o = gi * 6
+                        rgbOut[o] = rx
+                        rgbOut[o + 1] = ry
+                        rgbOut[o + 2] = gxVal
+                        rgbOut[o + 3] = gyVal
+                        rgbOut[o + 4] = bx
+                        rgbOut[o + 5] = by
+                        rgbEnergy += rx.toDouble() * rx + ry.toDouble() * ry +
+                            gxVal.toDouble() * gxVal + gyVal.toDouble() * gyVal +
+                            bx.toDouble() * bx + by.toDouble() * by
+                    }
+                    gi++
+                }
+            }
+        }
+        tGrayGradEnergy = gEnergy
+        tRgbGradEnergy = rgbEnergy
+    }
+}
+
 /** Template prepared once (gray + optional ARGB color frame + power-of-2 pyramid levels) and cached across searches. */
 class PreparedTemplate private constructor(
     val name: String,
@@ -284,14 +714,43 @@ class PreparedTemplate private constructor(
     }
 
     private val levels = HashMap<Int, TemplateLevel>()
+    private val channelGrays = HashMap<SearchChannel, GrayImage>()
+    private val channelLevels = HashMap<Int, TemplateLevel>()
     private val scaledVariants = HashMap<Long, PreparedTemplate>()
     private var mirroredVariant: PreparedTemplate? = null
     private var centerFocusedVariant: PreparedTemplate? = null
 
+    @Volatile
+    private var cachedProfile: ShapeColorProfile? = null
+
+    internal fun shapeColorProfile(): ShapeColorProfile {
+        cachedProfile?.let { return it }
+        return synchronized(this) {
+            cachedProfile ?: ShapeColorProfile(gray, colorFrame).also { cachedProfile = it }
+        }
+    }
+
+    internal fun searchChannelFor(mode: TemplateMatchMode): SearchChannel {
+        if (mode == TemplateMatchMode.SHAPE_ONLY || colorFrame == null) return SearchChannel.LUMA
+        return shapeColorProfile().preferredColorChannel
+    }
+
     @Synchronized
     fun level(factor: Int): TemplateLevel = levels.getOrPut(factor) { TemplateLevel(gray.downsample(factor)) }
 
-    /** Returns a cached bilinear-resized copy of this template for cross-resolution matching. */
+    @Synchronized
+    internal fun channelLevel(channel: SearchChannel, factor: Int): TemplateLevel {
+        if (channel == SearchChannel.LUMA || colorFrame == null) return level(factor)
+        val key = (channel.ordinal shl 8) or factor
+        return channelLevels.getOrPut(key) {
+            val base = channelGrays.getOrPut(channel) {
+                GrayImage.fromFrameChannel(colorFrame, 0, 0, colorFrame.width, colorFrame.height, channel)
+            }
+            TemplateLevel(base.downsample(factor))
+        }
+    }
+
+    /** Returns a cached bilinear-resized copy of this template (preserving RGB colorFrame) for cross-resolution matching. */
     @Synchronized
     fun scaled(scaleX: Double, scaleY: Double): PreparedTemplate {
         val nw = (width * scaleX).roundToInt().coerceAtLeast(4)
@@ -299,15 +758,17 @@ class PreparedTemplate private constructor(
         if (nw == width && nh == height) return this
         val key = (nw.toLong() shl 32) or (nh.toLong() and 0xFFFF_FFFFL)
         return scaledVariants.getOrPut(key) {
-            PreparedTemplate("$name@${nw}x$nh", gray.resizeBilinear(nw, nh))
+            val resizedColor = colorFrame?.resizeBilinear(nw, nh)
+            val resizedGray = if (resizedColor != null) GrayImage.fromFrame(resizedColor) else gray.resizeBilinear(nw, nh)
+            PreparedTemplate("$name@${nw}x$nh", resizedGray, resizedColor)
         }
     }
 
-    /** Returns a cached horizontally mirrored (left <-> right) template for moving characters. */
+    /** Returns a cached horizontally mirrored (left <-> right) template (preserving RGB colorFrame) for moving characters. */
     @Synchronized
     fun mirroredX(): PreparedTemplate {
         mirroredVariant?.let { return it }
-        val built = PreparedTemplate("$name#mirrorX", gray.flipHorizontal())
+        val built = PreparedTemplate("$name#mirrorX", gray.flipHorizontal(), colorFrame?.flipHorizontal())
         mirroredVariant = built
         return built
     }
@@ -326,7 +787,7 @@ class PreparedTemplate private constructor(
         if (mx == 0 && my == 0) return this
         val cw = width - mx * 2
         val ch = height - my * 2
-        val built = PreparedTemplate("$name#core", gray.crop(mx, my, cw, ch))
+        val built = PreparedTemplate("$name#core", gray.crop(mx, my, cw, ch), colorFrame?.crop(mx, my, cw, ch))
         centerFocusedVariant = built
         return built
     }
@@ -358,21 +819,24 @@ class TemplateLevel(val img: GrayImage) {
 }
 
 /**
- * Coarse-to-fine normalized cross-correlation (NCC) template matcher.
+ * Coarse-to-fine Shape + Color normalized cross-correlation (NCC) template matcher.
  *
- * 1. Direct single-pass downsampled coarse NCC search (skips allocating a full-screen grayscale buffer
- *    when the template is not present on screen).
+ * 1. Direct single-pass downsampled coarse NCC search (with automatic opponent-chroma channel
+ *    selection on isoluminant templates and 5µs 3×3 color-aware peak pre-ranking so wrong-color
+ *    decoys never crowd out or hijack the true-colored target).
  * 2. Exact 2x pyramid refinement (8 -> 4 -> 2 -> 1) on a tightly bounded local patch around each
- *    candidate, with power-of-2 phase alignment and tight NMS so adjacent icons never mask each other.
- * 3. Full-resolution NCC verification with high-confidence early-exit in [findWithStats].
+ *    candidate, with power-of-2 phase alignment and tight NMS.
+ * 3. Full-resolution Shape (3×3 oriented Sobel gradient cosine + contrast guard) and Color
+ *    (spatial opponent-chroma + vivid-region + brightness-level fidelity) verification so BOTH
+ *    contour shape AND true RGB color must match accurately.
  * 4. Shared-pyramid single-pass multi-scale matching in [findMultiScale] with sub-millisecond
- *    local-patch fine scale refinement (±1.5%..±4%) so templates score 90%+ across different screen
- *    resolutions, DPIs, or gallery screenshots in tens of milliseconds.
+ *    local-patch fine scale refinement (±1.5%..±4%) preserving full RGB color verification.
  */
 object TemplateMatcher {
     private const val FLAT_EPS = 1e-2
     private const val MAX_CANDIDATES = 16
-    private const val MULTI_SCALE_MAX_CANDIDATES = 6
+    private const val COLOR_MAX_CANDIDATES = 24
+    private const val MULTI_SCALE_MAX_CANDIDATES = 8
     private const val EARLY_EXIT_SCORE = 0.92
     private const val COARSE_REFINE_RADIUS = 3
     private const val FULL_REFINE_RADIUS = 2
@@ -399,12 +863,20 @@ object TemplateMatcher {
         1.00, 0.93, 1.08, 0.87, 0.80, 0.73, 0.67, 0.62, 0.56, 0.50, 0.44, 1.16, 1.25, 1.35, 1.50, 1.68, 1.85
     )
 
+    private data class CoarsePeak(
+        val x: Int,
+        val y: Int,
+        val rawScore: Double,
+        val rankScore: Double
+    )
+
     private data class ScaleProbe(
         val scale: Double,
         val template: PreparedTemplate,
+        val channel: SearchChannel,
         val factor: Int,
-        val bestCoarse: Double,
-        val candidates: List<Triple<Int, Int, Double>>
+        val bestRank: Double,
+        val candidates: List<CoarsePeak>
     )
 
     fun find(
@@ -414,8 +886,11 @@ object TemplateMatcher {
         regionLeft: Int = 0,
         regionTop: Int = 0,
         regionRight: Int = frame.width,
-        regionBottom: Int = frame.height
-    ): MatchResult? = findWithStats(frame, template, threshold, regionLeft, regionTop, regionRight, regionBottom).match
+        regionBottom: Int = frame.height,
+        matchMode: TemplateMatchMode = TemplateMatchMode.SHAPE_AND_COLOR
+    ): MatchResult? = findWithStats(
+        frame, template, threshold, regionLeft, regionTop, regionRight, regionBottom, matchMode
+    ).match
 
     fun findWithStats(
         frame: Frame,
@@ -424,7 +899,8 @@ object TemplateMatcher {
         regionLeft: Int = 0,
         regionTop: Int = 0,
         regionRight: Int = frame.width,
-        regionBottom: Int = frame.height
+        regionBottom: Int = frame.height,
+        matchMode: TemplateMatchMode = TemplateMatchMode.SHAPE_AND_COLOR
     ): SearchOutcome {
         val left = regionLeft.coerceIn(0, frame.width)
         val top = regionTop.coerceIn(0, frame.height)
@@ -434,15 +910,15 @@ object TemplateMatcher {
         val rh = bottom - top
         if (rw < template.width || rh < template.height) return SearchOutcome(null, 0.0)
 
+        val channel = template.searchChannelFor(matchMode)
         val factor = template.coarseFactor
-        val coarseImg = frame.cachedDownsampledGray(left, top, rw, rh, factor)
-        return findWithPrecomputedCoarse(frame, left, top, rw, rh, template, factor, coarseImg, threshold)
+        val coarseImg = frame.cachedDownsampledChannel(left, top, rw, rh, factor, channel)
+        return findWithPrecomputedCoarse(frame, left, top, rw, rh, template, channel, factor, coarseImg, threshold, matchMode)
     }
 
     /**
-     * Fast shared-pyramid multi-scale search across 0.50x..1.50x with local-patch fine scale refinement.
-     * Reuses downsampled coarse screen buffers across all probe scales and refines probe peaks directly
-     * without recomputing coarse maps, achieving 90%+ accuracy in tens of milliseconds.
+     * Fast shared-pyramid multi-scale search across 0.44x..1.85x with local-patch fine scale refinement
+     * and full shape + color verification.
      */
     fun findMultiScale(
         frame: Frame,
@@ -452,7 +928,8 @@ object TemplateMatcher {
         regionTop: Int = 0,
         regionRight: Int = frame.width,
         regionBottom: Int = frame.height,
-        skipScales: List<Double> = emptyList()
+        skipScales: List<Double> = emptyList(),
+        matchMode: TemplateMatchMode = TemplateMatchMode.SHAPE_AND_COLOR
     ): MultiScaleOutcome {
         val left = regionLeft.coerceIn(0, frame.width)
         val top = regionTop.coerceIn(0, frame.height)
@@ -462,7 +939,8 @@ object TemplateMatcher {
         val rh = bottom - top
         if (rw < 8 || rh < 8) return MultiScaleOutcome(null, 0.0, 1.0)
 
-        fun coarseScreen(factor: Int): GrayImage = frame.cachedDownsampledGray(left, top, rw, rh, factor)
+        val channel = template.searchChannelFor(matchMode)
+        fun coarseScreen(factor: Int): GrayImage = frame.cachedDownsampledChannel(left, top, rw, rh, factor, channel)
 
         val probeCoarseMin = (threshold - 0.48).coerceIn(0.18, 0.42)
         val earlyExitTarget = max(threshold, EARLY_EXIT_SCORE)
@@ -474,7 +952,8 @@ object TemplateMatcher {
         var bestCenterX = -1
         var bestCenterY = -1
 
-        fun recordCandidate(cand: PreparedTemplate, scale: Double, relX: Int, relY: Int, score: Double) {
+        fun recordCandidate(cand: PreparedTemplate, scale: Double, relX: Int, relY: Int, rawScore: Double) {
+            val score = verifyShapeAndColor(frame, left + relX, top + relY, cand, rawScore, matchMode)
             if (score > bestScore) {
                 bestScore = score
                 bestScale = scale
@@ -486,56 +965,59 @@ object TemplateMatcher {
             }
         }
 
-        // Phase 1: Single-pass coarse screening across scales (preserving top candidates to avoid re-scanning)
+        // Phase 1: Single-pass coarse screening across scales (preserving color-ranked top candidates)
         for (s in AUTO_SCALE_GRID) {
             if (skipScales.any { abs(it - s) < 0.015 }) continue
             val cand = template.scaled(s, s)
             if (cand.width < 8 || cand.height < 8 || cand.width > rw || cand.height > rh) continue
             val pf = cand.probeCoarseFactor
             val cImg = coarseScreen(pf)
-            val cTpl = cand.level(pf)
+            val cTpl = cand.channelLevel(channel, pf)
             if (cImg.width < cTpl.img.width || cImg.height < cTpl.img.height) continue
-            val peaks = coarseSearch(cImg, cTpl, probeCoarseMin, MULTI_SCALE_MAX_CANDIDATES)
+            val peaks = coarseSearch(
+                frame, left, top, pf, cImg, cTpl, cand, probeCoarseMin, MULTI_SCALE_MAX_CANDIDATES, matchMode
+            )
             if (peaks.isEmpty()) continue
-            val topCoarse = peaks.first().third
-            if (topCoarse < probeCoarseMin * 0.75) continue
+            val topPeak = peaks.first()
+            if (topPeak.rawScore < probeCoarseMin * 0.75) continue
 
-            // Immediate fast-path verification if coarse peak is already overwhelmingly strong
-            if (topCoarse >= 0.88) {
-                val p0 = peaks.first()
+            // Immediate fast-path verification if coarse shape+color rank is already overwhelmingly strong
+            if (topPeak.rankScore >= 0.86) {
                 val refined = if (pf <= 1) {
-                    refineFull(cImg, cand, p0.first, p0.second, radius = FULL_REFINE_RADIUS)
+                    refineFull(cImg, cand, channel, topPeak.x, topPeak.y, radius = FULL_REFINE_RADIUS)
                 } else {
-                    refineCandidateFromFrame(frame, left, top, rw, rh, cand, pf, p0.first, p0.second)
+                    refineCandidateFromFrame(frame, left, top, rw, rh, cand, channel, pf, topPeak.x, topPeak.y)
                 }
                 recordCandidate(cand, s, refined.first, refined.second, refined.third)
                 if (bestMatch != null && bestScore >= earlyExitTarget) {
                     return refineScaleLocally(
-                        frame, template, left, top, right, bottom, threshold,
-                        bestScale, bestCenterX, bestCenterY, bestScore, bestMatch
+                        frame, template, channel, left, top, right, bottom, threshold,
+                        bestScale, bestCenterX, bestCenterY, bestScore, bestMatch, matchMode
                     )
                 }
             }
-            probes += ScaleProbe(s, cand, pf, topCoarse, peaks)
+            probes += ScaleProbe(s, cand, channel, pf, topPeak.rankScore, peaks)
         }
 
         if (probes.isEmpty()) {
             return MultiScaleOutcome(bestMatch, bestScore, bestScale)
         }
-        probes.sortByDescending { it.bestCoarse }
+        probes.sortByDescending { it.bestRank }
 
         // Phase 2: Verify top 3 coarse-ranked scales directly from their saved coarse peaks
         val topCount = min(3, probes.size)
         for (i in 0 until topCount) {
             val probe = probes[i]
             val cImg = coarseScreen(probe.factor)
-            val topCoarse = probe.bestCoarse
+            val topRank = probe.bestRank
             for ((idx, c) in probe.candidates.withIndex()) {
-                if (idx >= 3 && c.third < topCoarse - 0.28) break
+                if (idx >= 3 && c.rankScore < topRank - 0.28) break
                 val refined = if (probe.factor <= 1) {
-                    refineFull(cImg, probe.template, c.first, c.second, radius = FULL_REFINE_RADIUS)
+                    refineFull(cImg, probe.template, probe.channel, c.x, c.y, radius = FULL_REFINE_RADIUS)
                 } else {
-                    refineCandidateFromFrame(frame, left, top, rw, rh, probe.template, probe.factor, c.first, c.second)
+                    refineCandidateFromFrame(
+                        frame, left, top, rw, rh, probe.template, probe.channel, probe.factor, c.x, c.y
+                    )
                 }
                 recordCandidate(probe.template, probe.scale, refined.first, refined.second, refined.third)
                 if (bestMatch != null && bestScore >= earlyExitTarget) break
@@ -548,8 +1030,8 @@ object TemplateMatcher {
             (bestMatch == null || bestScore < max(threshold + 0.08, 0.94))
         ) {
             return refineScaleLocally(
-                frame, template, left, top, right, bottom, threshold,
-                bestScale, bestCenterX, bestCenterY, bestScore, bestMatch
+                frame, template, channel, left, top, right, bottom, threshold,
+                bestScale, bestCenterX, bestCenterY, bestScore, bestMatch, matchMode
             )
         }
         return MultiScaleOutcome(bestMatch, bestScore, bestScale)
@@ -562,6 +1044,7 @@ object TemplateMatcher {
     private fun refineScaleLocally(
         frame: Frame,
         template: PreparedTemplate,
+        channel: SearchChannel,
         regionLeft: Int,
         regionTop: Int,
         regionRight: Int,
@@ -571,7 +1054,8 @@ object TemplateMatcher {
         centerX: Int,
         centerY: Int,
         initialScore: Double,
-        initialMatch: MatchResult?
+        initialMatch: MatchResult?,
+        matchMode: TemplateMatchMode
     ): MultiScaleOutcome {
         var bestScore = initialScore
         var bestScale = anchorScale
@@ -594,7 +1078,7 @@ object TemplateMatcher {
         val patchH = patchBottom - patchTop
         if (patchW < 8 || patchH < 8) return MultiScaleOutcome(bestMatch, bestScore, bestScale)
 
-        val patchGray = GrayImage.fromFrame(frame, patchLeft, patchTop, patchW, patchH)
+        val patchGray = GrayImage.fromFrameChannel(frame, patchLeft, patchTop, patchW, patchH, channel)
         val tried = ArrayList<Double>(6)
         tried += anchorScale
 
@@ -608,23 +1092,26 @@ object TemplateMatcher {
             val estY = (bestCy - cand.height / 2 - patchTop).coerceIn(0, patchH - cand.height)
             // Use quick 2x pre-centering inside the tiny patch if template is large, then exact full-res ±3px
             val refined = if (min(cand.width, cand.height) >= 48 && patchW >= cand.width + 8 && patchH >= cand.height + 8) {
-                val c2 = refineAt(patchGray, cand, 2, estX / 2, estY / 2, radius = 4)
-                refineFull(patchGray, cand, c2.first * 2, c2.second * 2, radius = 2)
+                val c2 = refineAt(patchGray, cand, channel, 2, estX / 2, estY / 2, radius = 4)
+                refineFull(patchGray, cand, channel, c2.first * 2, c2.second * 2, radius = 2)
             } else {
-                refineFull(patchGray, cand, estX, estY, radius = 6)
+                refineFull(patchGray, cand, channel, estX, estY, radius = 6)
             }
-            if (refined.third > bestScore) {
-                bestScore = refined.third
+            val verified = verifyShapeAndColor(
+                frame, patchLeft + refined.first, patchTop + refined.second, cand, refined.third, matchMode
+            )
+            if (verified > bestScore) {
+                bestScore = verified
                 bestScale = s
                 bestCx = patchLeft + refined.first + cand.width / 2
                 bestCy = patchTop + refined.second + cand.height / 2
-                if (refined.third >= threshold) {
+                if (verified >= threshold) {
                     bestMatch = MatchResult(
                         patchLeft + refined.first,
                         patchTop + refined.second,
                         cand.width,
                         cand.height,
-                        refined.third
+                        verified
                     )
                 }
                 return true
@@ -661,35 +1148,49 @@ object TemplateMatcher {
         rw: Int,
         rh: Int,
         template: PreparedTemplate,
+        channel: SearchChannel,
         factor: Int,
         coarseImg: GrayImage,
-        threshold: Double
+        threshold: Double,
+        matchMode: TemplateMatchMode
     ): SearchOutcome {
-        val coarseTpl = template.level(factor)
+        val coarseTpl = template.channelLevel(channel, factor)
         if (coarseImg.width < coarseTpl.img.width || coarseImg.height < coarseTpl.img.height) {
             return SearchOutcome(null, 0.0)
         }
 
         val coarseMin = (threshold - 0.45).coerceIn(0.15, 0.48)
-        val candidates = coarseSearch(coarseImg, coarseTpl, coarseMin, MAX_CANDIDATES)
+        val maxCands = if (matchMode != TemplateMatchMode.SHAPE_ONLY && template.colorFrame != null) {
+            COLOR_MAX_CANDIDATES
+        } else {
+            MAX_CANDIDATES
+        }
+        val candidates = coarseSearch(
+            frame, left, top, factor, coarseImg, coarseTpl, template, coarseMin, maxCands, matchMode
+        )
         if (candidates.isEmpty()) return SearchOutcome(null, 0.0)
 
         var bestScore = 0.0
         var bestMatch: MatchResult? = null
         val earlyExitTarget = max(threshold, EARLY_EXIT_SCORE)
-        val topCoarse = candidates.first().third
+        val topRank = candidates.first().rankScore
 
         for ((idx, c) in candidates.withIndex()) {
-            if (idx >= 4 && c.third < topCoarse - 0.30) break
+            if (idx >= 4 && c.rankScore < topRank - 0.30) break
             val refined = if (factor <= 1) {
-                refineFull(coarseImg, template, c.first, c.second, radius = FULL_REFINE_RADIUS)
+                refineFull(coarseImg, template, channel, c.x, c.y, radius = FULL_REFINE_RADIUS)
             } else {
-                refineCandidateFromFrame(frame, left, top, rw, rh, template, factor, c.first, c.second)
+                refineCandidateFromFrame(frame, left, top, rw, rh, template, channel, factor, c.x, c.y)
             }
-            if (refined.third > bestScore) {
-                bestScore = refined.third
-                if (refined.third >= threshold) {
-                    bestMatch = MatchResult(refined.first + left, refined.second + top, template.width, template.height, refined.third)
+            val verified = verifyShapeAndColor(
+                frame, refined.first + left, refined.second + top, template, refined.third, matchMode
+            )
+            if (verified > bestScore) {
+                bestScore = verified
+                if (verified >= threshold) {
+                    bestMatch = MatchResult(
+                        refined.first + left, refined.second + top, template.width, template.height, verified
+                    )
                 }
             }
             if (bestMatch != null && (bestScore >= earlyExitTarget || (idx >= 2 && bestScore >= threshold + 0.05))) break
@@ -705,7 +1206,38 @@ object TemplateMatcher {
         regionLeft: Int = 0,
         regionTop: Int = 0,
         regionRight: Int = frame.width,
+        regionBottom: Int = frame.height,
+        matchMode: TemplateMatchMode = TemplateMatchMode.SHAPE_AND_COLOR
+    ): List<MatchResult> = findAllInternal(
+        frame, template, threshold, maxResults, regionLeft, regionTop, regionRight, regionBottom, matchMode, verify = true
+    )
+
+    /** Raw coarse-to-fine NCC candidate extractor for Tier 2 Vision AI Refiner (which runs its own HOG+HSV+SSIM). */
+    internal fun findAllRawNcc(
+        frame: Frame,
+        template: PreparedTemplate,
+        threshold: Double,
+        maxResults: Int = 24,
+        regionLeft: Int = 0,
+        regionTop: Int = 0,
+        regionRight: Int = frame.width,
         regionBottom: Int = frame.height
+    ): List<MatchResult> = findAllInternal(
+        frame, template, threshold, maxResults, regionLeft, regionTop, regionRight, regionBottom,
+        TemplateMatchMode.SHAPE_ONLY, verify = false
+    )
+
+    private fun findAllInternal(
+        frame: Frame,
+        template: PreparedTemplate,
+        threshold: Double,
+        maxResults: Int,
+        regionLeft: Int,
+        regionTop: Int,
+        regionRight: Int,
+        regionBottom: Int,
+        matchMode: TemplateMatchMode,
+        verify: Boolean
     ): List<MatchResult> {
         val left = regionLeft.coerceIn(0, frame.width)
         val top = regionTop.coerceIn(0, frame.height)
@@ -715,33 +1247,42 @@ object TemplateMatcher {
         val rh = bottom - top
         if (rw < template.width || rh < template.height) return emptyList()
 
+        val channel = if (verify) template.searchChannelFor(matchMode) else SearchChannel.LUMA
         val factor = template.coarseFactor
-        val coarseImg = frame.cachedDownsampledGray(left, top, rw, rh, factor)
-        val coarseTpl = template.level(factor)
+        val coarseImg = frame.cachedDownsampledChannel(left, top, rw, rh, factor, channel)
+        val coarseTpl = template.channelLevel(channel, factor)
         if (coarseImg.width < coarseTpl.img.width || coarseImg.height < coarseTpl.img.height) return emptyList()
 
         val coarseMin = (threshold - 0.38).coerceIn(0.18, 0.50)
-        val wanted = min(max(MAX_CANDIDATES, maxResults * 2), 64)
-        val candidates = coarseSearch(coarseImg, coarseTpl, coarseMin, wanted)
+        val wanted = min(max(COLOR_MAX_CANDIDATES, maxResults * 2), 64)
+        val candidates = coarseSearch(
+            frame, left, top, factor, coarseImg, coarseTpl, template, coarseMin, wanted,
+            if (verify) matchMode else TemplateMatchMode.SHAPE_ONLY
+        )
         if (candidates.isEmpty()) return emptyList()
 
         val minNmsX = max(4, template.width / 2)
         val minNmsY = max(4, template.height / 2)
         val results = ArrayList<MatchResult>()
-        val topCoarse = candidates.first().third
+        val topRank = candidates.first().rankScore
         val softCoarseFloor = (threshold - 0.30).coerceAtLeast(0.18)
         var consecutiveMisses = 0
         var distinctAccepted = 0
 
         for ((idx, c) in candidates.withIndex()) {
             // Stop refining noisy low-scoring tail peaks once top peaks have been checked and keep missing
-            if (idx >= 8 && consecutiveMisses >= 8 && c.third < softCoarseFloor) break
-            if (idx >= 12 && consecutiveMisses >= 10 && c.third < topCoarse - 0.25) break
+            if (idx >= 8 && consecutiveMisses >= 8 && c.rankScore < softCoarseFloor) break
+            if (idx >= 12 && consecutiveMisses >= 10 && c.rankScore < topRank - 0.25) break
 
-            val (fx, fy, score) = if (factor <= 1) {
-                Triple(c.first, c.second, c.third.coerceIn(0.0, 1.0))
+            val (fx, fy, rawScore) = if (factor <= 1) {
+                Triple(c.x, c.y, c.rawScore.coerceIn(0.0, 1.0))
             } else {
-                refineCandidateFromFrame(frame, left, top, rw, rh, template, factor, c.first, c.second)
+                refineCandidateFromFrame(frame, left, top, rw, rh, template, channel, factor, c.x, c.y)
+            }
+            val score = if (verify) {
+                verifyShapeAndColor(frame, fx + left, fy + top, template, rawScore, matchMode)
+            } else {
+                rawScore.coerceIn(0.0, 1.0)
             }
             if (score >= threshold) {
                 val mx = fx + left
@@ -771,7 +1312,292 @@ object TemplateMatcher {
     }
 
     /**
-     * Converts only the small local patch around a coarse candidate from [frame] into full-res grayscale
+     * Full-resolution dual-cue verifier combining:
+     * 1. **Shape fidelity (`shapeScore`)**: 3×3 Sobel oriented gradient cosine similarity
+     *    (6-channel RGB-Sobel in [TemplateMatchMode.SHAPE_AND_COLOR]/[TemplateMatchMode.STRICT],
+     *    luma-Sobel in [TemplateMatchMode.SHAPE_ONLY]) plus an edge-magnitude contrast guard.
+     * 2. **Color fidelity (`colorScore`)**: per-pixel spatial opponent-chroma (`R-G`, `(R+G)/2-B`)
+     *    strongly weighted on vivid pixels + vivid-region fidelity + deadzoned brightness-level similarity.
+     */
+    internal fun verifyShapeAndColor(
+        frame: Frame,
+        rx: Int,
+        ry: Int,
+        template: PreparedTemplate,
+        rawNccScore: Double,
+        matchMode: TemplateMatchMode
+    ): Double {
+        val ncc = rawNccScore.coerceIn(0.0, 1.0)
+        if (ncc < 0.30) return ncc
+        if (rx < 0 || ry < 0 || rx + template.width > frame.width || ry + template.height > frame.height) {
+            return ncc
+        }
+
+        val profile = template.shapeColorProfile()
+        val pw = profile.pw
+        val ph = profile.ph
+        val stride = profile.stride
+        val n = profile.n
+        val useColor = matchMode != TemplateMatchMode.SHAPE_ONLY && profile.hasColor
+        val strict = matchMode == TemplateMatchMode.STRICT
+
+        val srcPx = frame.pixels
+        val fw = frame.width
+        val invArea = 1f / (stride * stride)
+
+        val cLuma = FloatArray(n)
+        val cR = if (useColor) FloatArray(n) else null
+        val cG = if (useColor) FloatArray(n) else null
+        val cB = if (useColor) FloatArray(n) else null
+
+        val chromaDeadzone = if (strict) 8.0 else 15.0
+        var weightedChromaErrSum = 0.0
+        var weightSum = 0.0
+        var vividChromaErrSum = 0.0
+        var vividCount = 0
+        var absLumaDiffSum = 0.0
+
+        val tLuma = profile.tLuma
+        val tRg = profile.tRg
+        val tYb = profile.tYb
+        val tChromaMag = profile.tChromaMag
+
+        for (gy in 0 until ph) {
+            val baseY = ry + gy * stride
+            val dstRow = gy * pw
+            for (gx in 0 until pw) {
+                val baseX = rx + gx * stride
+                val r: Float
+                val g: Float
+                val b: Float
+                if (stride == 1) {
+                    val p = srcPx[baseY * fw + baseX]
+                    r = ((p shr 16) and 0xFF).toFloat()
+                    g = ((p shr 8) and 0xFF).toFloat()
+                    b = (p and 0xFF).toFloat()
+                } else {
+                    var sr = 0
+                    var sg = 0
+                    var sb = 0
+                    for (dy in 0 until stride) {
+                        var si = (baseY + dy) * fw + baseX
+                        for (dx in 0 until stride) {
+                            val p = srcPx[si++]
+                            sr += (p shr 16) and 0xFF
+                            sg += (p shr 8) and 0xFF
+                            sb += p and 0xFF
+                        }
+                    }
+                    r = sr * invArea
+                    g = sg * invArea
+                    b = sb * invArea
+                }
+                val idx = dstRow + gx
+                val lum = r * 0.299f + g * 0.587f + b * 0.114f
+                cLuma[idx] = lum
+
+                if (useColor && cR != null && cG != null && cB != null &&
+                    tRg != null && tYb != null && tChromaMag != null
+                ) {
+                    cR[idx] = r
+                    cG[idx] = g
+                    cB[idx] = b
+
+                    val rg = r - g
+                    val yb = 0.5f * (r + g) - b
+                    val dRg = (rg - tRg[idx]).toDouble()
+                    val dYb = (yb - tYb[idx]).toDouble()
+                    val chromaDist = sqrt(dRg * dRg + dYb * dYb)
+                    val effChroma = (chromaDist - chromaDeadzone).coerceAtLeast(0.0)
+                    val cMag = sqrt(rg.toDouble() * rg + yb.toDouble() * yb)
+                    val maxChroma = max(tChromaMag[idx].toDouble(), cMag)
+                    val w = 1.0 + 3.0 * (maxChroma / 255.0).coerceAtMost(1.5)
+                    weightedChromaErrSum += w * effChroma
+                    weightSum += w
+                    if (maxChroma >= 36.0) {
+                        vividChromaErrSum += effChroma
+                        vividCount++
+                    }
+                    absLumaDiffSum += abs(lum.toDouble() - tLuma[idx].toDouble())
+                }
+            }
+        }
+
+        // 1. Shape score via 3×3 oriented Sobel gradient cosine similarity + contrast energy guard
+        val shapeScore: Double = if (profile.gradCount > 0) {
+            if (useColor && profile.tRgbGrad != null && cR != null && cG != null && cB != null) {
+                val tEnergy = profile.tRgbGradEnergy
+                if (tEnergy < 48.0) {
+                    ncc
+                } else {
+                    val tGrad = profile.tRgbGrad
+                    var dot = 0.0
+                    var cEnergy = 0.0
+                    var gi = 0
+                    for (y in 1 until ph - 1) {
+                        val rPrev = (y - 1) * pw
+                        val rCurr = y * pw
+                        val rNext = (y + 1) * pw
+                        for (x in 1 until pw - 1) {
+                            val crx = ((cR[rPrev + x + 1] + 2f * cR[rCurr + x + 1] + cR[rNext + x + 1]) -
+                                (cR[rPrev + x - 1] + 2f * cR[rCurr + x - 1] + cR[rNext + x - 1])).toDouble()
+                            val cry = ((cR[rNext + x - 1] + 2f * cR[rNext + x] + cR[rNext + x + 1]) -
+                                (cR[rPrev + x - 1] + 2f * cR[rPrev + x] + cR[rPrev + x + 1])).toDouble()
+                            val cgx = ((cG[rPrev + x + 1] + 2f * cG[rCurr + x + 1] + cG[rNext + x + 1]) -
+                                (cG[rPrev + x - 1] + 2f * cG[rCurr + x - 1] + cG[rNext + x - 1])).toDouble()
+                            val cgy = ((cG[rNext + x - 1] + 2f * cG[rNext + x] + cG[rNext + x + 1]) -
+                                (cG[rPrev + x - 1] + 2f * cG[rPrev + x] + cG[rPrev + x + 1])).toDouble()
+                            val cbx = ((cB[rPrev + x + 1] + 2f * cB[rCurr + x + 1] + cB[rNext + x + 1]) -
+                                (cB[rPrev + x - 1] + 2f * cB[rCurr + x - 1] + cB[rNext + x - 1])).toDouble()
+                            val cby = ((cB[rNext + x - 1] + 2f * cB[rNext + x] + cB[rNext + x + 1]) -
+                                (cB[rPrev + x - 1] + 2f * cB[rPrev + x] + cB[rPrev + x + 1])).toDouble()
+                            val o = gi * 6
+                            dot += tGrad[o] * crx + tGrad[o + 1] * cry +
+                                tGrad[o + 2] * cgx + tGrad[o + 3] * cgy +
+                                tGrad[o + 4] * cbx + tGrad[o + 5] * cby
+                            cEnergy += crx * crx + cry * cry + cgx * cgx + cgy * cgy + cbx * cbx + cby * cby
+                            gi++
+                        }
+                    }
+                    if (cEnergy < 48.0) {
+                        0.0
+                    } else {
+                        val rawCos = (dot / sqrt(tEnergy * cEnergy)).coerceIn(0.0, 1.0)
+                        val ampRatio = sqrt(min(cEnergy, tEnergy) / max(cEnergy, tEnergy))
+                        val minAmp = if (strict) 0.68 else 0.50
+                        val ampFactor = if (ampRatio >= minAmp) 1.0 else (ampRatio / minAmp).coerceIn(0.0, 1.0)
+                        rawCos * (0.45 + 0.55 * ampFactor)
+                    }
+                }
+            } else {
+                val tEnergy = profile.tGrayGradEnergy
+                if (tEnergy < 16.0) {
+                    ncc
+                } else {
+                    val tGx = profile.tGrayGx
+                    val tGy = profile.tGrayGy
+                    var dot = 0.0
+                    var cEnergy = 0.0
+                    var gi = 0
+                    for (y in 1 until ph - 1) {
+                        val rPrev = (y - 1) * pw
+                        val rCurr = y * pw
+                        val rNext = (y + 1) * pw
+                        for (x in 1 until pw - 1) {
+                            val gx = ((cLuma[rPrev + x + 1] + 2f * cLuma[rCurr + x + 1] + cLuma[rNext + x + 1]) -
+                                (cLuma[rPrev + x - 1] + 2f * cLuma[rCurr + x - 1] + cLuma[rNext + x - 1])).toDouble()
+                            val gy = ((cLuma[rNext + x - 1] + 2f * cLuma[rNext + x] + cLuma[rNext + x + 1]) -
+                                (cLuma[rPrev + x - 1] + 2f * cLuma[rPrev + x] + cLuma[rPrev + x + 1])).toDouble()
+                            dot += tGx[gi] * gx + tGy[gi] * gy
+                            cEnergy += gx * gx + gy * gy
+                            gi++
+                        }
+                    }
+                    if (cEnergy < 16.0) {
+                        0.0
+                    } else {
+                        val rawCos = (dot / sqrt(tEnergy * cEnergy)).coerceIn(0.0, 1.0)
+                        val ampRatio = sqrt(min(cEnergy, tEnergy) / max(cEnergy, tEnergy))
+                        val ampFactor = if (ampRatio >= 0.45) 1.0 else (ampRatio / 0.45).coerceIn(0.0, 1.0)
+                        rawCos * (0.50 + 0.50 * ampFactor)
+                    }
+                }
+            }
+        } else {
+            ncc
+        }
+
+        if (!useColor) {
+            // SHAPE_ONLY mode: luminance NCC + oriented Sobel shape edges (ignores hue/color differences)
+            val weighted = 0.56 * ncc + 0.44 * shapeScore
+            val shapeGated = ncc * (0.45 + 0.55 * shapeScore)
+            return min(weighted, shapeGated).coerceIn(0.0, 1.0)
+        }
+
+        // 2. Color score: spatial opponent-chroma + vivid-region emphasis + brightness-level guard
+        val meanChromaErr = if (weightSum > 0.0) weightedChromaErrSum / weightSum else 0.0
+        val chromaScale = if (strict) 82.0 else 125.0
+        val globalChromaSim = (1.0 - meanChromaErr / chromaScale).coerceIn(0.0, 1.0)
+        val minVividPixels = max(4, n / 25)
+        val chromaSim = if (vividCount >= minVividPixels) {
+            val vividMeanErr = vividChromaErrSum / vividCount
+            val vividScale = if (strict) 95.0 else 145.0
+            val vividSim = (1.0 - vividMeanErr / vividScale).coerceIn(0.0, 1.0)
+            min(globalChromaSim, 0.35 * globalChromaSim + 0.65 * vividSim)
+        } else {
+            globalChromaSim
+        }
+
+        val meanLumaDiff = absLumaDiffSum / n.coerceAtLeast(1)
+        val lumaDeadzone = if (strict) 12.0 else 24.0
+        val lumaScale = if (strict) 78.0 else 120.0
+        val lumaLevelSim = (1.0 - (meanLumaDiff - lumaDeadzone).coerceAtLeast(0.0) / lumaScale).coerceIn(0.0, 1.0)
+
+        val colorScore = min(chromaSim, lumaLevelSim) * 0.55 + (0.65 * chromaSim + 0.35 * lumaLevelSim) * 0.45
+
+        return if (strict) {
+            val structScore = 0.48 * ncc + 0.52 * shapeScore
+            val weighted = 0.34 * ncc + 0.34 * shapeScore + 0.32 * colorScore
+            val colorGated = structScore * (0.15 + 0.85 * colorScore)
+            val shapeGated = ncc * (0.28 + 0.72 * shapeScore)
+            min(weighted, min(colorGated, shapeGated)).coerceIn(0.0, 1.0)
+        } else {
+            val structScore = 0.58 * ncc + 0.42 * shapeScore
+            val weighted = 0.44 * ncc + 0.26 * shapeScore + 0.30 * colorScore
+            val colorGated = structScore * (0.25 + 0.75 * colorScore)
+            val shapeGated = ncc * (0.45 + 0.55 * shapeScore)
+            min(weighted, min(colorGated, shapeGated)).coerceIn(0.0, 1.0)
+        }
+    }
+
+    /**
+     * Ultra-fast (~0.2µs) 3×3 spatial RGB similarity estimate used only to sort coarse peaks so
+     * true-colored targets jump ahead of wrong-color decoys of identical shape before refinement.
+     */
+    private fun quickCoarseColorSim(
+        frame: Frame,
+        baseX: Int,
+        baseY: Int,
+        template: PreparedTemplate
+    ): Double {
+        val cells = template.shapeColorProfile().coarseCellsRgb ?: return 1.0
+        val tw = template.width
+        val th = template.height
+        if (baseX < 0 || baseY < 0 || baseX + tw > frame.width || baseY + th > frame.height) return 1.0
+        val px = frame.pixels
+        val fw = frame.width
+        var errSum = 0.0
+        for (cy in 0 until 3) {
+            val yA = baseY + ((cy * 4 + 1) * th) / 12
+            val yB = (baseY + ((cy * 4 + 3) * th) / 12).coerceAtMost(baseY + th - 1)
+            val rowA = yA * fw
+            val rowB = yB * fw
+            for (cx in 0 until 3) {
+                val xA = baseX + ((cx * 4 + 1) * tw) / 12
+                val xB = (baseX + ((cx * 4 + 3) * tw) / 12).coerceAtMost(baseX + tw - 1)
+                val p0 = px[rowA + xA]
+                val p1 = px[rowA + xB]
+                val p2 = px[rowB + xA]
+                val p3 = px[rowB + xB]
+                val cR = (((p0 shr 16) and 0xFF) + ((p1 shr 16) and 0xFF) + ((p2 shr 16) and 0xFF) + ((p3 shr 16) and 0xFF)) * 0.25f
+                val cG = (((p0 shr 8) and 0xFF) + ((p1 shr 8) and 0xFF) + ((p2 shr 8) and 0xFF) + ((p3 shr 8) and 0xFF)) * 0.25f
+                val cB = ((p0 and 0xFF) + (p1 and 0xFF) + (p2 and 0xFF) + (p3 and 0xFF)) * 0.25f
+                val o = (cy * 3 + cx) * 3
+                val tR = cells[o]
+                val tG = cells[o + 1]
+                val tB = cells[o + 2]
+                val dRg = abs((cR - cG) - (tR - tG)).toDouble()
+                val dYb = abs((0.5f * (cR + cG) - cB) - (0.5f * (tR + tG) - tB)).toDouble()
+                val dLum = abs((cR + cG + cB) - (tR + tG + tB)) / 3.0
+                errSum += (0.5 * (dRg + dYb) + 0.35 * (dLum - 18.0).coerceAtLeast(0.0))
+            }
+        }
+        val avgErr = errSum / 9.0
+        return (1.0 - (avgErr - 12.0).coerceAtLeast(0.0) / 135.0).coerceIn(0.0, 1.0)
+    }
+
+    /**
+     * Converts only the small local patch around a coarse candidate from [frame] into full-res channel image
      * with exact power-of-2 phase alignment, avoiding a full-screen 10 MB FloatArray allocation.
      */
     private fun refineCandidateFromFrame(
@@ -781,6 +1607,7 @@ object TemplateMatcher {
         rw: Int,
         rh: Int,
         template: PreparedTemplate,
+        channel: SearchChannel,
         startFactor: Int,
         startX: Int,
         startY: Int
@@ -793,22 +1620,24 @@ object TemplateMatcher {
         val relX1 = max(relX0 + template.width, startX * startFactor + template.width + pad).coerceAtMost(rw)
         val relY1 = max(relY0 + template.height, startY * startFactor + template.height + pad).coerceAtMost(rh)
 
-        val patchGray = GrayImage.fromFrame(
+        val patchGray = GrayImage.fromFrameChannel(
             frame = frame,
             left = regionLeft + relX0,
             top = regionTop + relY0,
             w = relX1 - relX0,
-            h = relY1 - relY0
+            h = relY1 - relY0,
+            channel = channel
         )
         val localStartX = (startX - relX0 / startFactor).coerceAtLeast(0)
         val localStartY = (startY - relY0 / startFactor).coerceAtLeast(0)
-        val refined = refineCandidate(patchGray, template, startFactor, localStartX, localStartY)
+        val refined = refineCandidate(patchGray, template, channel, startFactor, localStartX, localStartY)
         return Triple(refined.first + relX0, refined.second + relY0, refined.third)
     }
 
     private fun refineCandidate(
         fullGray: GrayImage,
         template: PreparedTemplate,
+        channel: SearchChannel,
         startFactor: Int,
         startX: Int,
         startY: Int
@@ -820,25 +1649,37 @@ object TemplateMatcher {
             val next = f / 2 // Exact because startFactor is a power of 2
             val px = cx * 2
             val py = cy * 2
-            val refined = refineAt(fullGray, template, next, px, py, radius = COARSE_REFINE_RADIUS)
+            val refined = refineAt(fullGray, template, channel, next, px, py, radius = COARSE_REFINE_RADIUS)
             cx = refined.first
             cy = refined.second
             f = next
         }
-        return refineFull(fullGray, template, cx, cy, radius = FULL_REFINE_RADIUS)
+        return refineFull(fullGray, template, channel, cx, cy, radius = FULL_REFINE_RADIUS)
     }
 
-    /** Exhaustive NCC over all coarse positions; returns top (x, y, coarseScore) peaks with tight NMS. */
-    private fun coarseSearch(img: GrayImage, tpl: TemplateLevel, minScore: Double, maxCount: Int): List<Triple<Int, Int, Double>> {
+    /** Exhaustive NCC over all coarse positions; returns top color-ranked peaks with tight NMS. */
+    private fun coarseSearch(
+        frame: Frame,
+        regionLeft: Int,
+        regionTop: Int,
+        factor: Int,
+        img: GrayImage,
+        tpl: TemplateLevel,
+        template: PreparedTemplate,
+        minScore: Double,
+        maxCount: Int,
+        matchMode: TemplateMatchMode
+    ): List<CoarsePeak> {
         val tw = tpl.img.width
         val th = tpl.img.height
         val ow = img.width - tw + 1
         val oh = img.height - th + 1
         if (ow <= 0 || oh <= 0) return emptyList()
         val scores = scoreMap(img, tpl, 0, 0, ow, oh)
+        val rankWithColor = matchMode != TemplateMatchMode.SHAPE_ONLY && template.colorFrame != null
 
-        val found = ArrayList<Triple<Int, Int, Double>>()
-        val fallbackPeaks = ArrayList<Triple<Int, Int, Double>>()
+        val found = ArrayList<CoarsePeak>()
+        val fallbackPeaks = ArrayList<CoarsePeak>()
         for (y in 0 until oh) {
             val rowOff = y * ow
             for (x in 0 until ow) {
@@ -858,26 +1699,33 @@ object TemplateMatcher {
                     }
                 }
                 if (isMax) {
-                    val item = Triple(x, y, s.toDouble())
-                    if (s >= minScore) found += item else fallbackPeaks += item
+                    val raw = s.toDouble()
+                    val rank = if (rankWithColor) {
+                        val cSim = quickCoarseColorSim(frame, regionLeft + x * factor, regionTop + y * factor, template)
+                        raw * (0.50 + 0.50 * cSim)
+                    } else {
+                        raw
+                    }
+                    val item = CoarsePeak(x, y, raw, rank)
+                    if (raw >= minScore) found += item else fallbackPeaks += item
                 }
             }
         }
         val pool = if (found.isNotEmpty()) {
-            found.sortByDescending { it.third }
+            found.sortByDescending { it.rankScore }
             found
         } else {
-            fallbackPeaks.sortByDescending { it.third }
+            fallbackPeaks.sortByDescending { it.rankScore }
             fallbackPeaks.take(6)
         }
-        val picked = ArrayList<Triple<Int, Int, Double>>()
+        val picked = ArrayList<CoarsePeak>()
         // Keep NMS radius tight so adjacent UI icons/troop cards never suppress each other
         val nmsX = max(2, min(tw / 3, 6))
         val nmsY = max(2, min(th / 3, 6))
         for (item in pool) {
-            val x = item.first
-            val y = item.second
-            if (picked.none { abs(it.first - x) < nmsX && abs(it.second - y) < nmsY }) {
+            val x = item.x
+            val y = item.y
+            if (picked.none { abs(it.x - x) < nmsX && abs(it.y - y) < nmsY }) {
                 picked += item
                 if (picked.size >= maxCount) break
             }
@@ -983,8 +1831,16 @@ object TemplateMatcher {
         return out
     }
 
-    private fun refineAt(full: GrayImage, template: PreparedTemplate, factor: Int, px: Int, py: Int, radius: Int): Pair<Int, Int> {
-        val tl = template.level(factor)
+    private fun refineAt(
+        full: GrayImage,
+        template: PreparedTemplate,
+        channel: SearchChannel,
+        factor: Int,
+        px: Int,
+        py: Int,
+        radius: Int
+    ): Pair<Int, Int> {
+        val tl = template.channelLevel(channel, factor)
         val tw = tl.img.width
         val th = tl.img.height
         val levelW = full.width / factor
@@ -1010,8 +1866,15 @@ object TemplateMatcher {
         return (x0 + best % ow) to (y0 + best / ow)
     }
 
-    private fun refineFull(full: GrayImage, template: PreparedTemplate, px: Int, py: Int, radius: Int): Triple<Int, Int, Double> {
-        val tl = template.level(1)
+    private fun refineFull(
+        full: GrayImage,
+        template: PreparedTemplate,
+        channel: SearchChannel,
+        px: Int,
+        py: Int,
+        radius: Int
+    ): Triple<Int, Int, Double> {
+        val tl = template.channelLevel(channel, 1)
         val maxX = full.width - template.width
         val maxY = full.height - template.height
         val x0 = (px - radius).coerceIn(0, maxX)
