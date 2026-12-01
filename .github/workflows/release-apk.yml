@@ -49,8 +49,8 @@ jobs:
           TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
           chmod +x gradlew
-          ./gradlew :core:test :app:testDebugUnitTest :player:testDebugUnitTest :ai-plugin:testDebugUnitTest \
-            :app:assembleDebug :player:assembleDebug :player:bundleDebug :export-bridge:assembleDebug :ai-plugin:assembleDebug \
+          ./gradlew :core:test :app:testDebugUnitTest :player:testDebugUnitTest :ai-plugin:testDebugUnitTest :wjm-converter:testDebugUnitTest \
+            :app:assembleDebug :player:assembleDebug :player:bundleDebug :export-bridge:assembleDebug :ai-plugin:assembleDebug :wjm-converter:assembleDebug \
             -PappVersion="${TAG_NAME}" --no-configuration-cache
 
       - name: Stage Android release artifacts
@@ -63,6 +63,7 @@ jobs:
           cp player/build/outputs/bundle/debug/player-debug.aab "release-assets/Wjust-Player-PlayStore-${TAG_NAME}-debug.aab"
           cp export-bridge/build/outputs/apk/debug/export-bridge-debug.apk "release-assets/Wjust-Export-Bridge.apk"
           cp ai-plugin/build/outputs/apk/debug/ai-plugin-debug.apk "release-assets/Wjust-AI-Plugin-${TAG_NAME}.apk"
+          cp wjm-converter/build/outputs/apk/debug/wjm-converter-debug.apk "release-assets/Wjust-WJM-Converter-${TAG_NAME}.apk"
 
       - name: Upload Android release artifacts
         uses: actions/upload-artifact@v4
