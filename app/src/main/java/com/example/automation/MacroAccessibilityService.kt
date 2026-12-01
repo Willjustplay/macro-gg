@@ -8,12 +8,16 @@ import android.content.Intent
 import android.graphics.Path
 import android.graphics.Rect
 import android.hardware.display.DisplayManager
+import android.hardware.input.InputManager
 import android.net.Uri
+import android.os.Build
 import android.os.SystemClock
 import android.provider.Settings
 import android.text.TextUtils
 import android.util.DisplayMetrics
 import android.view.Display
+import android.view.View
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.example.data.RecordedGesture
@@ -829,6 +833,41 @@ class MacroAccessibilityService : AccessibilityService() {
         suspend fun tryDismissRecentCard(targetAppLabel: String): Boolean {
             val svc = instance ?: return false
             return svc.tryDismissRecentCardByAccessibility(targetAppLabel)
+        }
+
+        /**
+         * Attaches a non-touchable overlay using `TYPE_ACCESSIBILITY_OVERLAY` through the active
+         * AccessibilityService WindowManager. Android's InputDispatcher treats `TYPE_ACCESSIBILITY_OVERLAY`
+         * as a trusted overlay across Android 7–16, so it NEVER triggers Android 12+ Untrusted Touch
+         * Blocking (`BLOCK_UNTRUSTED_TOUCHES`) or sets `FLAG_WINDOW_IS_OBSCURED` on games underneath.
+         *
+         * Returns the owning [WindowManager] on success (callers MUST remove the view via this same
+         * WindowManager), or `null` if the AccessibilityService is not yet connected.
+         */
+        fun addTrustedOverlay(view: View, params: WindowManager.LayoutParams): WindowManager? {
+            val svc = instance ?: return null
+            val wm = svc.getSystemService(WindowManager::class.java) ?: return null
+            params.type = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+            return runCatching {
+                wm.addView(view, params)
+                wm
+            }.getOrNull()
+        }
+
+        /**
+         * Returns a safe `WindowManager.LayoutParams.alpha` value for fallback `TYPE_APPLICATION_OVERLAY`
+         * non-touchable windows when AccessibilityService is not yet connected, guaranteed to remain
+         * below Android 12+ `InputManager.maximumObscuringOpacityForTouch` (default 0.8f) even when
+         * two fallback layers overlap (`1 - (1 - 0.44)^2 = 0.686 < 0.80`).
+         */
+        fun safeUntrustedOverlayAlpha(context: Context): Float {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val maxOpacity = runCatching {
+                    context.getSystemService(InputManager::class.java)?.maximumObscuringOpacityForTouch
+                }.getOrNull() ?: 0.8f
+                return (maxOpacity * 0.55f).coerceIn(0.15f, 0.44f)
+            }
+            return 0.78f
         }
 
         /**

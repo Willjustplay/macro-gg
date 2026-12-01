@@ -142,6 +142,7 @@ class PlayerAfkBlackScreenController(
     private val onStopMacro: () -> Unit
 ) {
     private var shieldView: View? = null
+    private var shieldWindowManager: WindowManager? = null
     private var pillView: LinearLayout? = null
     private var pillParams: WindowManager.LayoutParams? = null
     private var detailTextView: TextView? = null
@@ -153,6 +154,8 @@ class PlayerAfkBlackScreenController(
     private var lastTapMs = 0L
 
     val isShowing: Boolean get() = shieldView != null || pillView != null
+
+    fun activePillView(): View? = pillView
 
     private fun dp(v: Int): Int = (v * context.resources.displayMetrics.density).toInt()
 
@@ -200,9 +203,18 @@ class PlayerAfkBlackScreenController(
             gravity = Gravity.TOP or Gravity.START
             screenBrightness = brightness
         }
-        runCatching {
-            windowManager.addView(shield, shieldParams)
+        val trustedWm = PlayerAccessibilityService.addTrustedOverlay(shield, shieldParams)
+        if (trustedWm != null) {
             shieldView = shield
+            shieldWindowManager = trustedWm
+        } else {
+            shieldParams.type = overlayType()
+            shieldParams.alpha = PlayerAccessibilityService.safeUntrustedOverlayAlpha(context)
+            runCatching {
+                windowManager.addView(shield, shieldParams)
+                shieldView = shield
+                shieldWindowManager = windowManager
+            }
         }
 
         val root = LinearLayout(context).apply {
@@ -367,7 +379,7 @@ class PlayerAfkBlackScreenController(
     fun dismiss() {
         burnInJob?.cancel(); burnInJob = null
         pillView?.let { runCatching { windowManager.removeView(it) } }
-        shieldView?.let { runCatching { windowManager.removeView(it) } }
-        pillView = null; pillParams = null; shieldView = null; detailTextView = null; lastTapMs = 0L
+        shieldView?.let { runCatching { (shieldWindowManager ?: windowManager).removeView(it) } }
+        pillView = null; pillParams = null; shieldView = null; shieldWindowManager = null; detailTextView = null; lastTapMs = 0L
     }
 }

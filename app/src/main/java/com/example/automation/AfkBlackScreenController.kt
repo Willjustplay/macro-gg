@@ -42,6 +42,7 @@ class AfkBlackScreenController(
     private val onStopMacro: () -> Unit
 ) {
     private var shieldView: View? = null
+    private var shieldWindowManager: WindowManager? = null
     private var pillView: LinearLayout? = null
     private var pillParams: WindowManager.LayoutParams? = null
     private var titleTextView: TextView? = null
@@ -57,6 +58,8 @@ class AfkBlackScreenController(
     private var lastTapMs = 0L
 
     val isShowing: Boolean get() = shieldView != null || pillView != null
+
+    fun activePillView(): View? = pillView
 
     private fun dp(v: Int): Int = (v * context.resources.displayMetrics.density).toInt()
 
@@ -116,9 +119,18 @@ class AfkBlackScreenController(
             screenBrightness = brightness
         }
 
-        runCatching {
-            windowManager.addView(shield, shieldParams)
+        val trustedWm = MacroAccessibilityService.addTrustedOverlay(shield, shieldParams)
+        if (trustedWm != null) {
             shieldView = shield
+            shieldWindowManager = trustedWm
+        } else {
+            shieldParams.type = overlayType()
+            shieldParams.alpha = MacroAccessibilityService.safeUntrustedOverlayAlpha(context)
+            runCatching {
+                windowManager.addView(shield, shieldParams)
+                shieldView = shield
+                shieldWindowManager = windowManager
+            }
         }
 
         // Layer 2: Compact low-glare Wake HUD Pill (double-tap or Wake button to exit AFK)
@@ -338,10 +350,11 @@ class AfkBlackScreenController(
         burnInJob?.cancel()
         burnInJob = null
         pillView?.let { runCatching { windowManager.removeView(it) } }
-        shieldView?.let { runCatching { windowManager.removeView(it) } }
+        shieldView?.let { runCatching { (shieldWindowManager ?: windowManager).removeView(it) } }
         pillView = null
         pillParams = null
         shieldView = null
+        shieldWindowManager = null
         titleTextView = null
         detailTextView = null
         hintTextView = null

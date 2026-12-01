@@ -8,12 +8,16 @@ import android.content.Intent
 import android.graphics.Path
 import android.graphics.Rect
 import android.hardware.display.DisplayManager
+import android.hardware.input.InputManager
 import android.net.Uri
+import android.os.Build
 import android.os.SystemClock
 import android.provider.Settings
 import android.text.TextUtils
 import android.util.DisplayMetrics
 import android.view.Display
+import android.view.View
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.example.data.RecordedGesture
@@ -829,6 +833,36 @@ class PlayerAccessibilityService : AccessibilityService() {
         suspend fun tryDismissRecentCard(targetAppLabel: String): Boolean {
             val svc = instance ?: return false
             return svc.tryDismissRecentCardByAccessibility(targetAppLabel)
+        }
+
+        /**
+         * Attaches a non-touchable overlay using `TYPE_ACCESSIBILITY_OVERLAY` through the active
+         * AccessibilityService WindowManager so Android 12–16 InputDispatcher treats it as a trusted
+         * overlay and never drops synthetic touches targeting games underneath.
+         */
+        fun addTrustedOverlay(view: View, params: WindowManager.LayoutParams): WindowManager? {
+            val svc = instance ?: return null
+            val wm = svc.getSystemService(WindowManager::class.java) ?: return null
+            params.type = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+            return runCatching {
+                wm.addView(view, params)
+                wm
+            }.getOrNull()
+        }
+
+        /**
+         * Safe `WindowManager.LayoutParams.alpha` for fallback `TYPE_APPLICATION_OVERLAY` pass-through
+         * windows when AccessibilityService is disconnected, staying strictly below Android 12+
+         * `maximumObscuringOpacityForTouch`.
+         */
+        fun safeUntrustedOverlayAlpha(context: Context): Float {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val maxOpacity = runCatching {
+                    context.getSystemService(InputManager::class.java)?.maximumObscuringOpacityForTouch
+                }.getOrNull() ?: 0.8f
+                return (maxOpacity * 0.55f).coerceIn(0.15f, 0.44f)
+            }
+            return 0.78f
         }
 
         /**

@@ -156,10 +156,13 @@ class FloatingOverlayService : Service() {
     private var markerEditorParams: WindowManager.LayoutParams? = null
 
     private var matchBoxView: MatchHighlightView? = null
+    private var matchBoxWm: WindowManager? = null
     private var visualDebugView: VisualDebugOverlayView? = null
+    private var visualDebugWm: WindowManager? = null
     private var actionTestPillView: View? = null
     private var actionTestLingerVisualDebug: Boolean = false
     private var swipePathView: SwipePathOverlayView? = null
+    private var swipePathWm: WindowManager? = null
     private val markerViews = mutableListOf<Pair<View, WindowManager.LayoutParams>>()
 
     private var screenWidth = 1080
@@ -270,25 +273,39 @@ class FloatingOverlayService : Service() {
         return Rect(cutLeft, cutTop, maxOf(sideGap, cutRight), maxOf(bottomGap, cutBottom))
     }
 
-    /** Temporarily makes any visible floating overlay window overlapping [minX..maxX]x[minY..maxY] non-touchable. */
+    private data class PassThroughState(
+        val view: View,
+        val wm: WindowManager,
+        val origFlags: Int,
+        val origAlpha: Float
+    )
+
+    /**
+     * Temporarily makes any visible floating overlay window overlapping `[minX..maxX]x[minY..maxY]`
+     * non-touchable AND sets `lp.alpha = 0f` so Android 12–16 `BLOCK_UNTRUSTED_TOUCHES` never drops
+     * the synthetic Accessibility gesture passing through to the game underneath.
+     */
     private fun enablePassThroughForOverlappingWindows(
         minX: Int,
         minY: Int,
         maxX: Int,
         maxY: Int
-    ): List<Pair<View, Int>> {
-        val candidates = listOfNotNull(
-            controlBarView,
-            logOverlayView,
-            hiddenBubbleView,
-            colorSpyView,
-            actionTestPillView
-        )
-        if (candidates.isEmpty()) return emptyList()
-        val toggled = ArrayList<Pair<View, Int>>(2)
+    ): List<PassThroughState> {
+        val toggled = ArrayList<PassThroughState>(4)
         val loc = IntArray(2)
-        val pad = 12
-        for (v in candidates) {
+        val pad = 14
+
+        // 1. Any touchable floating window intersecting the gesture bounds
+        val touchableCandidates = ArrayList<View>(8).apply {
+            controlBarView?.let { add(it) }
+            logOverlayView?.let { add(it) }
+            hiddenBubbleView?.let { add(it) }
+            colorSpyView?.let { add(it) }
+            actionTestPillView?.let { add(it) }
+            afkController?.activePillView()?.let { add(it) }
+            for ((mv, _) in markerViews) add(mv)
+        }
+        for (v in touchableCandidates) {
             if (!v.isAttachedToWindow || v.visibility != View.VISIBLE || v.width <= 0 || v.height <= 0) continue
             val lp = v.layoutParams as? WindowManager.LayoutParams ?: continue
             if ((lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0) continue
@@ -299,21 +316,47 @@ class FloatingOverlayService : Service() {
             val b = loc[1] + v.height + pad
             if (maxX >= l && minX <= r && maxY >= t && minY <= b) {
                 val origFlags = lp.flags
+                val origAlpha = lp.alpha
                 lp.flags = origFlags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                lp.alpha = 0f
                 runCatching { windowManager.updateViewLayout(v, lp) }.onSuccess {
-                    toggled += v to origFlags
+                    toggled += PassThroughState(v, windowManager, origFlags, origAlpha)
                 }
             }
         }
+
+        // 2. Safety net: if any full-screen debug overlay is still attached via fallback
+        // TYPE_APPLICATION_OVERLAY (not TYPE_ACCESSIBILITY_OVERLAY), temporarily drop its alpha to 0f
+        // so it can never contribute to Android 12+ obscuring opacity or FLAG_WINDOW_IS_OBSCURED.
+        val fallbackDebugLayers = listOf(
+            visualDebugView to visualDebugWm,
+            matchBoxView to matchBoxWm,
+            swipePathView to swipePathWm
+        )
+        for ((v, wm) in fallbackDebugLayers) {
+            if (v == null || wm !== windowManager) continue
+            if (!v.isAttachedToWindow || v.visibility != View.VISIBLE) continue
+            val lp = v.layoutParams as? WindowManager.LayoutParams ?: continue
+            if (lp.type == WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY) continue
+            if (lp.alpha <= 0.01f) continue
+            val origFlags = lp.flags
+            val origAlpha = lp.alpha
+            lp.alpha = 0f
+            runCatching { windowManager.updateViewLayout(v, lp) }.onSuccess {
+                toggled += PassThroughState(v, windowManager, origFlags, origAlpha)
+            }
+        }
+
         return toggled
     }
 
-    private fun restorePassThroughWindows(toggled: List<Pair<View, Int>>) {
-        for ((v, origFlags) in toggled) {
-            if (!v.isAttachedToWindow) continue
-            val lp = v.layoutParams as? WindowManager.LayoutParams ?: continue
-            lp.flags = origFlags
-            runCatching { windowManager.updateViewLayout(v, lp) }
+    private fun restorePassThroughWindows(toggled: List<PassThroughState>) {
+        for (st in toggled) {
+            if (!st.view.isAttachedToWindow) continue
+            val lp = st.view.layoutParams as? WindowManager.LayoutParams ?: continue
+            lp.flags = st.origFlags
+            lp.alpha = st.origAlpha
+            runCatching { st.wm.updateViewLayout(st.view, lp) }
         }
     }
 
@@ -519,6 +562,27 @@ class FloatingOverlayService : Service() {
             ExecutionLogBus.error("Gagal menampilkan overlay: ${t.message}")
             false
         }
+    }
+
+    /**
+     * Attaches a non-touchable full-screen visual overlay (`VisualDebugOverlayView`,
+     * `MatchHighlightView`, `SwipePathOverlayView`) using `TYPE_ACCESSIBILITY_OVERLAY` whenever
+     * AccessibilityService is connected so Android 12–16 never blocks synthetic clicks underneath
+     * (`BLOCK_UNTRUSTED_TOUCHES`) and games with `filterTouchesWhenObscured` never drop clicks.
+     * Falls back to `TYPE_APPLICATION_OVERLAY` with a guaranteed-safe low alpha when disconnected.
+     */
+    private fun addNonTouchableOverlay(view: View, params: WindowManager.LayoutParams): WindowManager? {
+        params.alpha = 1f
+        val trustedWm = MacroAccessibilityService.addTrustedOverlay(view, params)
+        if (trustedWm != null) return trustedWm
+        params.type = overlayType()
+        params.alpha = MacroAccessibilityService.safeUntrustedOverlayAlpha(this)
+        return if (safeAddView(view, params)) windowManager else null
+    }
+
+    private fun removeManagedOverlay(view: View?, wm: WindowManager?) {
+        val v = view ?: return
+        runCatching { (wm ?: windowManager).removeView(v) }
     }
 
     private fun applyFullScreenCutout(params: WindowManager.LayoutParams) {
@@ -2149,17 +2213,20 @@ class FloatingOverlayService : Service() {
         val params = recorderParams ?: return
         if (view.isForwardingGesture || !MacroAccessibilityService.isConnected.value) return
         view.isForwardingGesture = true
+        val origAlpha = params.alpha
         serviceScope.launch {
             try {
                 params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                params.alpha = 0f
                 try { windowManager.updateViewLayout(view, params) } catch (_: Throwable) {}
-                delay(25L)
+                delay(28L)
                 MacroAccessibilityService.dispatchRecordedGesture(gesture, 1f)
                 delay(35L)
             } finally {
                 view.isForwardingGesture = false
                 if (recorderOverlayView === view) {
                     params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+                    params.alpha = origAlpha
                     try { windowManager.updateViewLayout(view, params) } catch (_: Throwable) {}
                 }
             }
@@ -2336,6 +2403,22 @@ class FloatingOverlayService : Service() {
         }
 
         serviceScope.launch {
+            MacroAccessibilityService.isConnected.collect { connected ->
+                if (!connected) return@collect
+                val wantDebug = AutomationCoordinator.visualDebugEnabled.value || actionTestLingerVisualDebug
+                if (wantDebug && (visualDebugView == null || visualDebugWm === windowManager || visualDebugView?.isAttachedToWindow == false)) {
+                    updateVisualDebugOverlay(false)
+                    updateVisualDebugOverlay(true)
+                }
+                val currentMatch = AutomationCoordinator.matchHighlight.value
+                if (currentMatch != null && (matchBoxView == null || matchBoxWm === windowManager || matchBoxView?.isAttachedToWindow == false)) {
+                    updateMatchHighlight(null)
+                    updateMatchHighlight(currentMatch)
+                }
+            }
+        }
+
+        serviceScope.launch {
             AutomationCoordinator.debugEvents.collect { ev ->
                 visualDebugView?.pushEvent(ev)
             }
@@ -2482,6 +2565,9 @@ class FloatingOverlayService : Service() {
             removeSwipePathOverlay()
             return
         }
+        if (swipePathView != null && swipePathView?.isAttachedToWindow == false) {
+            removeSwipePathOverlay()
+        }
         if (swipePathView == null) {
             val v = SwipePathOverlayView(this, markerHalfPx)
             val params = WindowManager.LayoutParams(
@@ -2493,8 +2579,10 @@ class FloatingOverlayService : Service() {
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT
             ).also { applyFullScreenCutout(it) }
-            if (safeAddView(v, params)) {
+            val wm = addNonTouchableOverlay(v, params)
+            if (wm != null) {
                 swipePathView = v
+                swipePathWm = wm
             } else {
                 return
             }
@@ -2505,21 +2593,24 @@ class FloatingOverlayService : Service() {
     }
 
     private fun removeSwipePathOverlay() {
-        swipePathView?.let {
-            try { windowManager.removeView(it) } catch (_: Throwable) {}
-        }
+        removeManagedOverlay(swipePathView, swipePathWm)
         swipePathView = null
+        swipePathWm = null
     }
 
     // ---- Live Match Bounding Box ----
 
     private fun updateMatchHighlight(highlight: MatchHighlight?) {
         if (highlight == null) {
-            matchBoxView?.let {
-                try { windowManager.removeView(it) } catch (_: Throwable) {}
-            }
+            removeManagedOverlay(matchBoxView, matchBoxWm)
             matchBoxView = null
+            matchBoxWm = null
             return
+        }
+        if (matchBoxView != null && matchBoxView?.isAttachedToWindow == false) {
+            removeManagedOverlay(matchBoxView, matchBoxWm)
+            matchBoxView = null
+            matchBoxWm = null
         }
         if (matchBoxView == null) {
             val v = MatchHighlightView(this)
@@ -2533,8 +2624,10 @@ class FloatingOverlayService : Service() {
                     WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT
             ).also { applyFullScreenCutout(it) }
-            if (safeAddView(v, params)) {
+            val wm = addNonTouchableOverlay(v, params)
+            if (wm != null) {
                 matchBoxView = v
+                matchBoxWm = wm
             } else {
                 return
             }
@@ -2544,12 +2637,17 @@ class FloatingOverlayService : Service() {
 
     private fun updateVisualDebugOverlay(enabled: Boolean) {
         if (!enabled) {
-            visualDebugView?.let { v ->
-                v.clearAll()
-                try { windowManager.removeView(v) } catch (_: Throwable) {}
-            }
+            visualDebugView?.clearAll()
+            removeManagedOverlay(visualDebugView, visualDebugWm)
             visualDebugView = null
+            visualDebugWm = null
             return
+        }
+        if (visualDebugView != null && visualDebugView?.isAttachedToWindow == false) {
+            visualDebugView?.clearAll()
+            removeManagedOverlay(visualDebugView, visualDebugWm)
+            visualDebugView = null
+            visualDebugWm = null
         }
         if (visualDebugView == null) {
             val v = VisualDebugOverlayView(this)
@@ -2563,9 +2661,11 @@ class FloatingOverlayService : Service() {
                     WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT
             ).also { applyFullScreenCutout(it) }
-            if (safeAddView(v, params)) {
+            val wm = addNonTouchableOverlay(v, params)
+            if (wm != null) {
                 v.updateVariables(AutomationCoordinator.liveVariables.value)
                 visualDebugView = v
+                visualDebugWm = wm
             }
         }
     }
@@ -2595,6 +2695,7 @@ class FloatingOverlayService : Service() {
 
         private val matchRect = RectF()
         private val labelRect = RectF()
+        private val screenLoc = IntArray(2)
 
         fun setHighlight(h: MatchHighlight) {
             current = h
@@ -2605,6 +2706,13 @@ class FloatingOverlayService : Service() {
             super.onDraw(canvas)
             val h = current ?: return
             val m = h.match
+            getLocationOnScreen(screenLoc)
+            val offX = screenLoc[0].toFloat()
+            val offY = screenLoc[1].toFloat()
+            canvas.save()
+            if (offX != 0f || offY != 0f) {
+                canvas.translate(-offX, -offY)
+            }
             matchRect.set(m.x.toFloat(), m.y.toFloat(), (m.x + m.width).toFloat(), (m.y + m.height).toFloat())
             canvas.drawRect(matchRect, fillPaint)
             canvas.drawRect(matchRect, boxPaint)
@@ -2613,6 +2721,7 @@ class FloatingOverlayService : Service() {
             labelRect.set(matchRect.left, ty, matchRect.left + tw + 12f * d, ty + 20f * d)
             canvas.drawRoundRect(labelRect, 4f * d, 4f * d, textBg)
             canvas.drawText(h.label, matchRect.left + 6f * d, ty + 14f * d, textPaint)
+            canvas.restore()
         }
     }
 
@@ -3507,7 +3616,7 @@ class FloatingOverlayService : Service() {
             }
             if (toggled.isEmpty()) return block()
             return try {
-                delay(18L)
+                delay(28L)
                 block()
             } finally {
                 withContext(NonCancellable + Dispatchers.Main.immediate) {

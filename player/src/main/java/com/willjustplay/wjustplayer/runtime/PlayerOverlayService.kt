@@ -1220,17 +1220,28 @@ class PlayerOverlayService : Service() {
         }
     }
 
+    private data class PassThroughState(
+        val view: View,
+        val origFlags: Int,
+        val origAlpha: Float
+    )
+
     private fun enablePassThroughForOverlappingWindows(
         minX: Int,
         minY: Int,
         maxX: Int,
         maxY: Int
-    ): List<Pair<View, Int>> {
-        val candidates = listOfNotNull(controlBarView, logOverlayView, hiddenBubbleView)
+    ): List<PassThroughState> {
+        val candidates = listOfNotNull(
+            controlBarView,
+            logOverlayView,
+            hiddenBubbleView,
+            afkController?.activePillView()
+        )
         if (candidates.isEmpty()) return emptyList()
-        val toggled = ArrayList<Pair<View, Int>>(2)
+        val toggled = ArrayList<PassThroughState>(2)
         val loc = IntArray(2)
-        val pad = 12
+        val pad = 14
         for (v in candidates) {
             if (!v.isAttachedToWindow || v.visibility != View.VISIBLE || v.width <= 0 || v.height <= 0) continue
             val lp = v.layoutParams as? WindowManager.LayoutParams ?: continue
@@ -1242,21 +1253,25 @@ class PlayerOverlayService : Service() {
             val b = loc[1] + v.height + pad
             if (maxX >= l && minX <= r && maxY >= t && minY <= b) {
                 val origFlags = lp.flags
+                val origAlpha = lp.alpha
                 lp.flags = origFlags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                // Android 12+ drops touches passing through TYPE_APPLICATION_OVERLAY windows with alpha > 0.8f
+                lp.alpha = 0f
                 runCatching { windowManager.updateViewLayout(v, lp) }.onSuccess {
-                    toggled += v to origFlags
+                    toggled += PassThroughState(v, origFlags, origAlpha)
                 }
             }
         }
         return toggled
     }
 
-    private fun restorePassThroughWindows(toggled: List<Pair<View, Int>>) {
-        for ((v, origFlags) in toggled) {
-            if (!v.isAttachedToWindow) continue
-            val lp = v.layoutParams as? WindowManager.LayoutParams ?: continue
-            lp.flags = origFlags
-            runCatching { windowManager.updateViewLayout(v, lp) }
+    private fun restorePassThroughWindows(toggled: List<PassThroughState>) {
+        for (st in toggled) {
+            if (!st.view.isAttachedToWindow) continue
+            val lp = st.view.layoutParams as? WindowManager.LayoutParams ?: continue
+            lp.flags = st.origFlags
+            lp.alpha = st.origAlpha
+            runCatching { windowManager.updateViewLayout(st.view, lp) }
         }
     }
 
@@ -1272,8 +1287,8 @@ class PlayerOverlayService : Service() {
 
         /**
          * Ensures synthetic gestures landing beneath the floating Player bar or log console pass
-         * straight through to the game (especially vital on 720×1280 Redfinger screens), with 0ms
-         * overhead whenever the gesture target does not intersect any visible overlay window.
+         * straight through to the game (especially vital on 720×1280 Redfinger screens & Android 12+
+         * untrusted touch rules), with 0ms overhead whenever non-overlapping.
          */
         suspend fun <T> withTouchPassthroughIfNeeded(
             minX: Int,
@@ -1292,7 +1307,7 @@ class PlayerOverlayService : Service() {
             }
             if (toggled.isEmpty()) return block()
             return try {
-                delay(18L)
+                delay(28L)
                 block()
             } finally {
                 withContext(NonCancellable + Dispatchers.Main.immediate) {

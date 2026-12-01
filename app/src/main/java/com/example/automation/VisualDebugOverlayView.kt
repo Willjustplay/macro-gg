@@ -69,6 +69,7 @@ class VisualDebugOverlayView(context: Context) : View(context) {
 
     private val swipePath = Path()
     private val tmpRect = RectF()
+    private val screenLoc = IntArray(2)
     private var tickScheduled = false
 
     private val repaintRunnable = Runnable {
@@ -126,6 +127,13 @@ class VisualDebugOverlayView(context: Context) : View(context) {
             }
         }
 
+        getLocationOnScreen(screenLoc)
+        val offX = screenLoc[0].toFloat()
+        val offY = screenLoc[1].toFloat()
+        canvas.save()
+        if (offX != 0f || offY != 0f) {
+            canvas.translate(-offX, -offY)
+        }
         for (item in events) {
             val progress = ((now - item.createdAtMs).toFloat() / item.ttlMs.toFloat()).coerceIn(0f, 1f)
             val alphaFactor = if (progress < 0.65f) 1f else (1f - (progress - 0.65f) / 0.35f).coerceIn(0f, 1f)
@@ -140,6 +148,7 @@ class VisualDebugOverlayView(context: Context) : View(context) {
                 is VisualDebugEvent.AiVerdict -> drawAiVerdict(canvas, ev, alpha)
             }
         }
+        canvas.restore()
 
         drawHudBadge(canvas)
 

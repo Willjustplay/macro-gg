@@ -1721,10 +1721,14 @@ object AutomationCoordinator {
                 override fun click(x: Int, y: Int, durationMs: Int): Boolean {
                     val dx = if (jitter > 0) Random.nextInt(-jitter, jitter + 1) else 0
                     val dy = if (jitter > 0) Random.nextInt(-jitter, jitter + 1) else 0
-                    val tx = (x + dx).coerceAtLeast(0).toFloat()
-                    val ty = (y + dy).coerceAtLeast(0).toFloat()
-                    ExecutionLogBus.action("Lua click(${tx.toInt()}, ${ty.toInt()}, ${durationMs}ms)")
-                    val ok = runBlocking { MacroAccessibilityService.dispatchClick(tx, ty, durationMs.toLong()) }
+                    val tx = (x + dx).coerceAtLeast(0)
+                    val ty = (y + dy).coerceAtLeast(0)
+                    ExecutionLogBus.action("Lua click($tx, $ty, ${durationMs}ms)")
+                    val ok = runBlocking {
+                        FloatingOverlayService.withTouchPassthroughIfNeeded(tx, ty, tx, ty) {
+                            MacroAccessibilityService.dispatchClick(tx.toFloat(), ty.toFloat(), durationMs.toLong())
+                        }
+                    }
                     if (ok) _actionsExecuted.value = counter.incrementAndGet()
                     return ok
                 }
@@ -1732,9 +1736,11 @@ object AutomationCoordinator {
                 override fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int): Boolean {
                     ExecutionLogBus.action("Lua swipe($x1,$y1 → $x2,$y2, ${durationMs}ms)")
                     val ok = runBlocking {
-                        MacroAccessibilityService.dispatchSwipe(
-                            x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(), durationMs.toLong()
-                        )
+                        FloatingOverlayService.withTouchPassthroughIfNeeded(x1, y1, x2, y2) {
+                            MacroAccessibilityService.dispatchSwipe(
+                                x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(), durationMs.toLong()
+                            )
+                        }
                     }
                     if (ok) _actionsExecuted.value = counter.incrementAndGet()
                     return ok
@@ -1742,8 +1748,11 @@ object AutomationCoordinator {
 
                 override fun zoom(cx: Int, cy: Int, zoomIn: Boolean, distancePx: Int, durationMs: Int): Boolean {
                     ExecutionLogBus.action("Lua ${if (zoomIn) "zoomIn" else "zoomOut"}($cx,$cy, ${distancePx}px)")
+                    val half = (distancePx.coerceIn(80, 900) / 2) + 20
                     val ok = runBlocking {
-                        MacroAccessibilityService.dispatchZoom(cx.toFloat(), cy.toFloat(), zoomIn, distancePx, durationMs.toLong())
+                        FloatingOverlayService.withTouchPassthroughIfNeeded(cx - half, cy - half, cx + half, cy + half) {
+                            MacroAccessibilityService.dispatchZoom(cx.toFloat(), cy.toFloat(), zoomIn, distancePx, durationMs.toLong())
+                        }
                     }
                     if (ok) _actionsExecuted.value = counter.incrementAndGet()
                     return ok
