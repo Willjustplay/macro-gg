@@ -163,6 +163,7 @@ class OverlayRecorderView(
 
         private val activePoints = mutableListOf<Int>()
         private val activePath = Path()
+        private val screenLoc = IntArray(2)
         private var strokeStartMs = 0L
         private var lastSampleMs = 0L
 
@@ -173,15 +174,22 @@ class OverlayRecorderView(
                 canvas.drawPath(activePath, trailPaint)
             }
             if (activePoints.size >= 2) {
-                canvas.drawCircle(activePoints[0].toFloat(), activePoints[1].toFloat(), 10f * d, dotPaint)
+                getLocationOnScreen(screenLoc)
+                canvas.drawCircle(
+                    activePoints[0] - screenLoc[0].toFloat(),
+                    activePoints[1] - screenLoc[1].toFloat(),
+                    10f * d,
+                    dotPaint
+                )
             }
         }
 
         @SuppressLint("ClickableViewAccessibility")
         override fun onTouchEvent(event: MotionEvent): Boolean {
             if (isForwardingGesture) return true
-            val rx = event.rawX.toInt().coerceAtLeast(0)
-            val ry = event.rawY.toInt().coerceAtLeast(0)
+            getLocationOnScreen(screenLoc)
+            val rx = (event.x + screenLoc[0]).toInt().coerceAtLeast(0)
+            val ry = (event.y + screenLoc[1]).toInt().coerceAtLeast(0)
             val now = System.currentTimeMillis()
 
             when (event.actionMasked) {

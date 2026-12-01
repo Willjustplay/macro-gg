@@ -547,17 +547,33 @@ private fun WjustMacroApp() {
     fun readSystemBarInsets(): IntArray {
         val activity = context as? Activity
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && activity != null) {
-            val ins = activity.windowManager.currentWindowMetrics.windowInsets.getInsetsIgnoringVisibility(
+            val wmInsets = activity.windowManager.currentWindowMetrics.windowInsets
+            val vis = wmInsets.getInsets(
                 android.view.WindowInsets.Type.systemBars() or android.view.WindowInsets.Type.displayCutout()
             )
-            return intArrayOf(ins.left, ins.top, ins.right, ins.bottom)
+            if (vis.left > 0 || vis.top > 0 || vis.right > 0 || vis.bottom > 0) {
+                return intArrayOf(vis.left, vis.top, vis.right, vis.bottom)
+            }
+            val cut = wmInsets.getInsetsIgnoringVisibility(android.view.WindowInsets.Type.displayCutout())
+            return intArrayOf(cut.left, cut.top, cut.right, cut.bottom)
         }
-        val statusResId = context.resources.getIdentifier("status_bar_height", "dimen", "android")
-        val statusH = if (statusResId > 0) context.resources.getDimensionPixelSize(statusResId) else 0
-        val navResId = context.resources.getIdentifier("navigation_bar_height", "dimen", "android")
-        val navH = if (navResId > 0) context.resources.getDimensionPixelSize(navResId) else 0
-        val (sw, sh) = screenMetrics()
-        return if (sw > sh) intArrayOf(0, statusH, navH, 0) else intArrayOf(0, statusH, 0, navH)
+        val real = DisplayMetrics()
+        val usable = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        activity?.windowManager?.defaultDisplay?.getRealMetrics(real)
+        @Suppress("DEPRECATION")
+        activity?.windowManager?.defaultDisplay?.getMetrics(usable)
+        val bottomGap = (real.heightPixels - usable.heightPixels).coerceAtLeast(0)
+        val sideGap = (real.widthPixels - usable.widthPixels).coerceAtLeast(0)
+        val cut = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching { activity?.windowManager?.defaultDisplay?.cutout }.getOrNull()
+        } else null
+        return intArrayOf(
+            cut?.safeInsetLeft ?: 0,
+            cut?.safeInsetTop ?: 0,
+            maxOf(sideGap, cut?.safeInsetRight ?: 0),
+            maxOf(bottomGap, cut?.safeInsetBottom ?: 0)
+        )
     }
 
     fun parentSetOf(m: Macro): MacroSet? =

@@ -73,6 +73,7 @@ import com.example.data.kind
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -171,6 +172,7 @@ class FloatingOverlayService : Service() {
         windowManager = getSystemService(WindowManager::class.java)
         store = LocalStore.get(this)
         AutomationCoordinator.attachStore(this)
+        activeInstance = this
         refreshScreenSize()
     }
 
@@ -228,6 +230,91 @@ class FloatingOverlayService : Service() {
         val bottomInset = if (bottomGap > 0) bottomGap else if (real.heightPixels >= real.widthPixels) navFallback else 0
         val rightInset = if (sideGap > 0) sideGap else if (real.widthPixels > real.heightPixels) navFallback else 0
         return Rect(0, statusH, rightInset, bottomInset)
+    }
+
+    /**
+     * Measures ONLY actual active system-bar / cutout insets for Calibration Auto-Detect so
+     * full-screen Redfinger cloud phones (where nav bar is hidden and real == usable) do not get a
+     * fabricated bottom margin that would shift clicks upward.
+     */
+    private fun detectVisibleSystemBarInsets(): Rect {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val wmInsets = windowManager.currentWindowMetrics.windowInsets
+            val vis = wmInsets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+            if (vis.left > 0 || vis.top > 0 || vis.right > 0 || vis.bottom > 0) {
+                return Rect(vis.left, vis.top, vis.right, vis.bottom)
+            }
+            val cut = wmInsets.getInsetsIgnoringVisibility(WindowInsets.Type.displayCutout())
+            return Rect(cut.left, cut.top, cut.right, cut.bottom)
+        }
+        val real = DisplayMetrics()
+        val usable = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        windowManager.defaultDisplay.getRealMetrics(real)
+        @Suppress("DEPRECATION")
+        windowManager.defaultDisplay.getMetrics(usable)
+        val bottomGap = (real.heightPixels - usable.heightPixels).coerceAtLeast(0)
+        val sideGap = (real.widthPixels - usable.widthPixels).coerceAtLeast(0)
+        val cutTop = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching { windowManager.defaultDisplay.cutout?.safeInsetTop ?: 0 }.getOrDefault(0)
+        } else 0
+        val cutLeft = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching { windowManager.defaultDisplay.cutout?.safeInsetLeft ?: 0 }.getOrDefault(0)
+        } else 0
+        val cutRight = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching { windowManager.defaultDisplay.cutout?.safeInsetRight ?: 0 }.getOrDefault(0)
+        } else 0
+        val cutBottom = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching { windowManager.defaultDisplay.cutout?.safeInsetBottom ?: 0 }.getOrDefault(0)
+        } else 0
+        return Rect(cutLeft, cutTop, maxOf(sideGap, cutRight), maxOf(bottomGap, cutBottom))
+    }
+
+    /** Temporarily makes any visible floating overlay window overlapping [minX..maxX]x[minY..maxY] non-touchable. */
+    private fun enablePassThroughForOverlappingWindows(
+        minX: Int,
+        minY: Int,
+        maxX: Int,
+        maxY: Int
+    ): List<Pair<View, Int>> {
+        val candidates = listOfNotNull(
+            controlBarView,
+            logOverlayView,
+            hiddenBubbleView,
+            colorSpyView,
+            actionTestPillView
+        )
+        if (candidates.isEmpty()) return emptyList()
+        val toggled = ArrayList<Pair<View, Int>>(2)
+        val loc = IntArray(2)
+        val pad = 12
+        for (v in candidates) {
+            if (!v.isAttachedToWindow || v.visibility != View.VISIBLE || v.width <= 0 || v.height <= 0) continue
+            val lp = v.layoutParams as? WindowManager.LayoutParams ?: continue
+            if ((lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0) continue
+            v.getLocationOnScreen(loc)
+            val l = loc[0] - pad
+            val t = loc[1] - pad
+            val r = loc[0] + v.width + pad
+            val b = loc[1] + v.height + pad
+            if (maxX >= l && minX <= r && maxY >= t && minY <= b) {
+                val origFlags = lp.flags
+                lp.flags = origFlags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                runCatching { windowManager.updateViewLayout(v, lp) }.onSuccess {
+                    toggled += v to origFlags
+                }
+            }
+        }
+        return toggled
+    }
+
+    private fun restorePassThroughWindows(toggled: List<Pair<View, Int>>) {
+        for ((v, origFlags) in toggled) {
+            if (!v.isAttachedToWindow) continue
+            val lp = v.layoutParams as? WindowManager.LayoutParams ?: continue
+            lp.flags = origFlags
+            runCatching { windowManager.updateViewLayout(v, lp) }
+        }
     }
 
     /**
@@ -834,7 +921,16 @@ class FloatingOverlayService : Service() {
                 )
             },
             onUpdateMacro = { updated ->
-                AutomationCoordinator.updateActiveMacro(persist = true) { updated }
+                refreshScreenSize()
+                val toSave = if ((updated.sourceWidth <= 0 || updated.sourceHeight <= 0) &&
+                    ResolutionScaler.hasCoordinateActions(updated)
+                ) {
+                    val (iw, ih) = ResolutionScaler.inferSourceSizeForDevice(updated, screenWidth, screenHeight)
+                    if (iw > 0 && ih > 0) updated.copy(sourceWidth = iw, sourceHeight = ih) else updated
+                } else {
+                    updated
+                }
+                AutomationCoordinator.updateActiveMacro(persist = true) { toSave }
                 Toast.makeText(this, "Setelan macro disimpan", Toast.LENGTH_SHORT).show()
             },
             onUpdateAutoScale = { enabled, srcW, srcH, mode ->
@@ -952,7 +1048,7 @@ class FloatingOverlayService : Service() {
                 launchCalibrationAreaPicker(reopenSettings = true)
             },
             onDetectNotchInsets = {
-                val r = readSystemBarInsets()
+                val r = detectVisibleSystemBarInsets()
                 intArrayOf(r.left, r.top, r.right, r.bottom)
             },
             onCalibrationChanged = { cal ->
@@ -1626,7 +1722,7 @@ class FloatingOverlayService : Service() {
             initialRight = cur.insetRight,
             initialBottom = cur.insetBottom,
             onDetectNotch = {
-                val r = readSystemBarInsets()
+                val r = detectVisibleSystemBarInsets()
                 intArrayOf(r.left, r.top, r.right, r.bottom)
             },
             onSave = { inL, inT, inR, inB ->
@@ -2020,7 +2116,8 @@ class FloatingOverlayService : Service() {
             WindowManager.LayoutParams.MATCH_PARENT,
             overlayType(),
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         ).also { applyFullScreenCutout(it) }
 
@@ -3331,6 +3428,7 @@ class FloatingOverlayService : Service() {
     }
 
     override fun onDestroy() {
+        if (activeInstance === this) activeInstance = null
         AutomationCoordinator.cancelActionTest()
         AutomationCoordinator.setOverlayActive(false)
         AutomationCoordinator.setAfkBlackScreenActive(false)
@@ -3383,6 +3481,40 @@ class FloatingOverlayService : Service() {
         const val EXTRA_TARGET_FOLDER = "target_folder"
         const val TARGET_ADD_BANNED_IMAGE = "__ADD_BANNED_IMAGE__"
         const val TARGET_ADD_BANNED_COLOR = "__ADD_BANNED_COLOR__"
+
+        @Volatile
+        private var activeInstance: FloatingOverlayService? = null
+
+        /**
+         * Ensures synthetic Accessibility taps/swipes landing beneath the floating control bar,
+         * log console, hidden bubble, or color spy pass straight through to the game (especially
+         * critical on small 720×1280 Redfinger screens), with 0ms overhead when non-overlapping.
+         */
+        suspend fun <T> withTouchPassthroughIfNeeded(
+            minX: Int,
+            minY: Int,
+            maxX: Int,
+            maxY: Int,
+            block: suspend () -> T
+        ): T {
+            val svc = activeInstance ?: return block()
+            val x1 = minOf(minX, maxX)
+            val y1 = minOf(minY, maxY)
+            val x2 = maxOf(minX, maxX)
+            val y2 = maxOf(minY, maxY)
+            val toggled = withContext(Dispatchers.Main.immediate) {
+                svc.enablePassThroughForOverlappingWindows(x1, y1, x2, y2)
+            }
+            if (toggled.isEmpty()) return block()
+            return try {
+                delay(18L)
+                block()
+            } finally {
+                withContext(NonCancellable + Dispatchers.Main.immediate) {
+                    svc.restorePassThroughWindows(toggled)
+                }
+            }
+        }
 
         fun start(
             context: Context,

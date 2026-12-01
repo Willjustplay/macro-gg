@@ -290,6 +290,8 @@ class MacroRunner(
     private var cachedPresenceFrameRef: Frame? = null
     private var cachedPresenceGuardKey: String = ""
     private var cachedPresenceHit: BannedZone? = null
+    /** Prevents spamming out-of-bounds coordinate warnings on every tap in the same run. */
+    private var outOfBoundsClickWarned: Boolean = false
 
     /**
      * Executes or validates a single [action] inside [macro] using the exact same resolution scaling,
@@ -720,6 +722,7 @@ class MacroRunner(
             pendingJump = null
             pendingSwitchBranchId = null
             branchCallDepth = 0
+            outOfBoundsClickWarned = false
             lastProgressMs = runtime.nowMs()
             val flow = runInternal(currentMacro, depth = 0)
             if (flow == FlowControl.SWITCH_TO_ACTIVE_MACRO) {
@@ -745,14 +748,74 @@ class MacroRunner(
         return ResolutionScaler.forMacro(macro, targetW, targetH, cal)
     }
 
+    /**
+     * Maps a point detected on a capture [Frame] ([frameW]×[frameH]) into live display pixels
+     * ([liveW]×[liveH]) so taps stay accurate on cloud phones/devices where capture buffers lag
+     * behind display resolution or orientation changes.
+     */
+    private fun mapFramePointToLive(
+        fx: Int,
+        fy: Int,
+        frameW: Int,
+        frameH: Int,
+        liveW: Int,
+        liveH: Int
+    ): Pair<Int, Int> {
+        val lw = liveW.coerceAtLeast(1)
+        val lh = liveH.coerceAtLeast(1)
+        if (frameW <= 0 || frameH <= 0 || (frameW == lw && frameH == lh)) {
+            return fx.coerceIn(0, lw - 1) to fy.coerceIn(0, lh - 1)
+        }
+        val lx = (((fx + 0.5) * lw.toDouble()) / frameW.toDouble()).toInt().coerceIn(0, lw - 1)
+        val ly = (((fy + 0.5) * lh.toDouble()) / frameH.toDouble()).toInt().coerceIn(0, lh - 1)
+        return lx to ly
+    }
+
+    private fun mapFrameMatchToLive(
+        match: MatchResult,
+        frameW: Int,
+        frameH: Int,
+        liveW: Int,
+        liveH: Int
+    ): MatchResult {
+        val lw = liveW.coerceAtLeast(1)
+        val lh = liveH.coerceAtLeast(1)
+        if (frameW <= 0 || frameH <= 0 || (frameW == lw && frameH == lh)) return match
+        val sx = lw.toDouble() / frameW.toDouble()
+        val sy = lh.toDouble() / frameH.toDouble()
+        val nx = (match.x * sx).roundToInt().coerceIn(0, lw - 1)
+        val ny = (match.y * sy).roundToInt().coerceIn(0, lh - 1)
+        val nw = (match.width * sx).roundToInt().coerceIn(1, (lw - nx).coerceAtLeast(1))
+        val nh = (match.height * sy).roundToInt().coerceIn(1, (lh - ny).coerceAtLeast(1))
+        return MatchResult(x = nx, y = ny, width = nw, height = nh, score = match.score)
+    }
+
     private suspend fun runInternal(macro: Macro, depth: Int): FlowControl {
         if (depth >= MAX_CHAIN_DEPTH) {
             runtime.log(LogLevel.WARN, "Batas kedalaman macro terhubung ($MAX_CHAIN_DEPTH) tercapai — dihentikan untuk mencegah loop tak hingga.")
             return FlowControl.NEXT
         }
-        val initialTransform = scaledTransform(macro, runtime.screenWidth, runtime.screenHeight)
+        val liveW = runtime.screenWidth.coerceAtLeast(1)
+        val liveH = runtime.screenHeight.coerceAtLeast(1)
+        val initialTransform = scaledTransform(macro, liveW, liveH)
         if (initialTransform.isScaling) {
             runtime.log(LogLevel.INFO, "Auto-Scale '${macro.name}': ${initialTransform.describe()}")
+        } else if (depth == 0 && ResolutionScaler.hasCoordinateActions(macro)) {
+            if (macro.sourceWidth <= 0 || macro.sourceHeight <= 0) {
+                runtime.log(
+                    LogLevel.WARN,
+                    "⚠ '${macro.name}' belum memiliki Resolusi Asal (layar ${liveW}×${liveH}). Jika posisi klik bergeser antar HP/Redfinger, atur Resolusi Asal di Auto-Scale atau gunakan 🎯 Kalibrasi Perangkat."
+                )
+            } else if (!macro.autoScaleResolution) {
+                val matchesOrientation = (macro.sourceWidth == liveW && macro.sourceHeight == liveH) ||
+                    (macro.sourceWidth == liveH && macro.sourceHeight == liveW)
+                if (!matchesOrientation) {
+                    runtime.log(
+                        LogLevel.WARN,
+                        "⚠ Auto-Scale OFF pada '${macro.name}' (asal ${macro.sourceWidth}×${macro.sourceHeight} ≠ layar ${liveW}×${liveH}) — titik klik dapat bergeser! Aktifkan Auto-Scale atau Kalibrasi Perangkat."
+                    )
+                }
+            }
         }
         val startedAt = runtime.nowMs()
         val maxDurationMs = if (macro.maxDurationMin > 0) macro.maxDurationMin * 60_000L else Long.MAX_VALUE
@@ -2693,26 +2756,31 @@ class MacroRunner(
             } else {
                 runtime.log(LogLevel.IMAGE, "Ditemukan '$winName' di (${matched.centerX},${matched.centerY}) $pct%$scaleSuffix$aiSuffix")
             }
-            runtime.onMatchFound(matched, "$winName $pct%")
+            val liveW = runtime.screenWidth.coerceAtLeast(1)
+            val liveH = runtime.screenHeight.coerceAtLeast(1)
+            val frameW = lastCapturedFrame?.width ?: liveW
+            val frameH = lastCapturedFrame?.height ?: liveH
+            val liveMatched = mapFrameMatchToLive(matched, frameW, frameH, liveW, liveH)
+            runtime.onMatchFound(liveMatched, "$winName $pct%")
             if (runtime.isVisualDebugEnabled() && aiMatchedReason.isBlank()) {
-                val clickTransform = scaledTransform(macro, runtime.screenWidth, runtime.screenHeight)
+                val clickTransform = scaledTransform(macro, liveW, liveH)
                 runtime.onVisualDebug(
                     VisualDebugEvent.ImageCheck(
                         label = winName.substringAfterLast('/').removeSuffix(".png"),
                         found = true,
-                        score = matched.score.toFloat(),
+                        score = liveMatched.score.toFloat(),
                         threshold = action.threshold,
-                        left = matched.x,
-                        top = matched.y,
-                        right = matched.x + matched.width,
-                        bottom = matched.y + matched.height,
+                        left = liveMatched.x,
+                        top = liveMatched.y,
+                        right = liveMatched.x + liveMatched.width,
+                        bottom = liveMatched.y + liveMatched.height,
                         scanRegion = action.region?.let { clickTransform.scaleRegion(it) }
                     )
                 )
             }
             markProgress()
             if (action.clickOnFound) {
-                val clickTransform = scaledTransform(macro, runtime.screenWidth, runtime.screenHeight)
+                val clickTransform = scaledTransform(macro, liveW, liveH)
                 val (ox, oy) = clickTransform.scaleDelta(action.offsetX, action.offsetY)
                 val taps = action.clickCount.coerceIn(1, 50)
                 val intervalMs = action.clickIntervalMs.coerceIn(0L, 5000L)
@@ -2720,10 +2788,9 @@ class MacroRunner(
                 if (taps > 1) {
                     runtime.log(LogLevel.ACTION, "Klik berulang gambar '$winName' ${taps}× (jeda ${intervalMs}ms).")
                 }
-                val liveW = runtime.screenWidth.coerceAtLeast(1)
-                val liveH = runtime.screenHeight.coerceAtLeast(1)
-                var clickTargetX = matched.centerX + ox
-                var clickTargetY = matched.centerY + oy
+                val (baseLiveX, baseLiveY) = mapFramePointToLive(matched.centerX, matched.centerY, frameW, frameH, liveW, liveH)
+                var clickTargetX = (baseLiveX + ox).coerceIn(1, (liveW - 2).coerceAtLeast(1))
+                var clickTargetY = (baseLiveY + oy).coerceIn(1, (liveH - 2).coerceAtLeast(1))
                 val altFinder: (Frame, List<BannedZone>) -> SafeScreenTarget? = { freshFrame, globalZones ->
                     val ft = scaledTransform(macro, freshFrame.width, freshFrame.height)
                     val sr = action.region?.let { ft.scaleRegion(it) }
@@ -2774,11 +2841,16 @@ class MacroRunner(
                                         ))
                             }
                             if (safe != null) {
-                                val sx = safe.centerX + ox
-                                val sy = safe.centerY + oy
+                                val (altLiveX, altLiveY) = mapFramePointToLive(
+                                    safe.centerX, safe.centerY,
+                                    freshFrame.width, freshFrame.height,
+                                    liveW, liveH
+                                )
+                                val sx = (altLiveX + ox).coerceIn(1, (liveW - 2).coerceAtLeast(1))
+                                val sy = (altLiveY + oy).coerceIn(1, (liveH - 2).coerceAtLeast(1))
                                 clickTargetX = sx
                                 clickTargetY = sy
-                                foundSafe = SafeScreenTarget(sx.coerceIn(1, liveW - 2), sy.coerceIn(1, liveH - 2), safe.score)
+                                foundSafe = SafeScreenTarget(sx, sy, safe.score)
                                 break
                             }
                         }
@@ -3065,9 +3137,10 @@ class MacroRunner(
                         }
                         if (hit != null) {
                             matchedRule = rule
-                            matchedPoint = hit.centerX to hit.centerY
+                            val liveHit = mapFrameMatchToLive(hit, f.width, f.height, liveW, liveH)
+                            matchedPoint = mapFramePointToLive(hit.centerX, hit.centerY, f.width, f.height, liveW, liveH)
                             matchedDesc = "$rLabel (gambar '${rule.imageName}' ${(hit.score * 100).toInt()}%)"
-                            runtime.onMatchFound(hit, rLabel)
+                            runtime.onMatchFound(liveHit, rLabel)
                             break
                         }
                     }
@@ -3092,7 +3165,8 @@ class MacroRunner(
                     }
                     BranchConditionType.TEXT -> {
                         if (globalBlockAll && rule.clickOnFound) continue
-                        val scaledRegion = rule.region?.let { frameTransform.scaleRegion(it) }
+                        val liveTransform = scaledTransform(macro, liveW, liveH)
+                        val scaledRegion = rule.region?.let { liveTransform.scaleRegion(it) }
                         val rawBlocks = runtime.recognizeText(scaledRegion, enhanced = rule.compareMode.isNumeric)
                         val blocks = if (rule.clickOnFound && globalGuard != null && globalGuard.bannedMode == BannedImageMode.AVOID_MATCH_AREA && frame != null && rawBlocks.isNotEmpty()) {
                             val fw = frame.width.coerceAtLeast(1)
@@ -3846,11 +3920,14 @@ class MacroRunner(
             return px to py
         }
 
-        suspend fun performInteraction(aimX: Int, aimY: Int, sw: Int, sh: Int, hit: TrackHit): Boolean {
-            val clickTransform = scaledTransform(macro, sw, sh)
+        suspend fun performInteraction(aimX: Int, aimY: Int, frameW: Int, frameH: Int, hit: TrackHit): Boolean {
+            val liveW = runtime.screenWidth.coerceAtLeast(4)
+            val liveH = runtime.screenHeight.coerceAtLeast(4)
+            val clickTransform = scaledTransform(macro, liveW, liveH)
+            val (liveAimX, liveAimY) = mapFramePointToLive(aimX, aimY, frameW, frameH, liveW, liveH)
             val (ox, oy) = clickTransform.scaleDelta(action.offsetX, action.offsetY)
-            val gx = (aimX + ox).coerceIn(1, (sw - 2).coerceAtLeast(1))
-            val gy = (aimY + oy).coerceIn(1, (sh - 2).coerceAtLeast(1))
+            val gx = (liveAimX + ox).coerceIn(1, (liveW - 2).coerceAtLeast(1))
+            val gy = (liveAimY + oy).coerceIn(1, (liveH - 2).coerceAtLeast(1))
             val pct = (hit.match.score * 100).toInt()
             val modeTag = when {
                 action.trackAnyMotion -> " [bebas warna]"
@@ -3867,24 +3944,24 @@ class MacroRunner(
                 }
                 TrackInteractionMode.DRAG_TO_POINT -> {
                     val (destX, destY) = clickTransform.scalePoint(action.targetX, action.targetY)
-                    val cx = destX.coerceIn(1, (sw - 2).coerceAtLeast(1))
-                    val cy = destY.coerceIn(1, (sh - 2).coerceAtLeast(1))
+                    val cx = destX.coerceIn(1, (liveW - 2).coerceAtLeast(1))
+                    val cy = destY.coerceIn(1, (liveH - 2).coerceAtLeast(1))
                     val dur = action.dragDurationMs.coerceIn(60L, 5000L)
                     runtime.log(LogLevel.ACTION, "Kejar '${hit.label}' $pct%$modeTag → Drag ($gx,$gy)→($cx,$cy) ${dur}ms$leadTag")
                     humanizedSwipe(macro, gx, gy, cx, cy, dur, label = hit.label)
                 }
                 TrackInteractionMode.DRAG_BY_OFFSET -> {
                     val (ddx, ddy) = clickTransform.scaleDelta(action.dragOffsetX, action.dragOffsetY)
-                    val cx = (gx + ddx).coerceIn(1, (sw - 2).coerceAtLeast(1))
-                    val cy = (gy + ddy).coerceIn(1, (sh - 2).coerceAtLeast(1))
+                    val cx = (gx + ddx).coerceIn(1, (liveW - 2).coerceAtLeast(1))
+                    val cy = (gy + ddy).coerceIn(1, (liveH - 2).coerceAtLeast(1))
                     val dur = action.dragDurationMs.coerceIn(60L, 5000L)
                     runtime.log(LogLevel.ACTION, "Kejar '${hit.label}' $pct%$modeTag → Drag ($gx,$gy)→($cx,$cy) ${dur}ms$leadTag")
                     humanizedSwipe(macro, gx, gy, cx, cy, dur, label = hit.label)
                 }
                 TrackInteractionMode.DRAG_FROM_POINT_TO_OBJECT -> {
                     val (sx, sy) = clickTransform.scalePoint(action.targetX, action.targetY)
-                    val cx = sx.coerceIn(1, (sw - 2).coerceAtLeast(1))
-                    val cy = sy.coerceIn(1, (sh - 2).coerceAtLeast(1))
+                    val cx = sx.coerceIn(1, (liveW - 2).coerceAtLeast(1))
+                    val cy = sy.coerceIn(1, (liveH - 2).coerceAtLeast(1))
                     val dur = action.dragDurationMs.coerceIn(60L, 5000L)
                     runtime.log(LogLevel.ACTION, "Kejar '${hit.label}' $pct%$modeTag → Drag ($cx,$cy)→($gx,$gy) ${dur}ms$leadTag")
                     humanizedSwipe(macro, cx, cy, gx, gy, dur, label = hit.label)
@@ -5206,6 +5283,13 @@ class MacroRunner(
     ): Boolean {
         val liveW = runtime.screenWidth.coerceAtLeast(4)
         val liveH = runtime.screenHeight.coerceAtLeast(4)
+        if (!outOfBoundsClickWarned && (x < 0 || x >= liveW || y < 0 || y >= liveH)) {
+            outOfBoundsClickWarned = true
+            runtime.log(
+                LogLevel.WARN,
+                "⚠ Target klik ($x,$y) berada di luar layar ${liveW}×${liveH} dan dijepit ke tepi. Periksa Resolusi Asal (Auto-Scale) atau 🎯 Kalibrasi Perangkat."
+            )
+        }
         val transform = scaledTransform(macro, liveW, liveH)
         val legacyJitter = transform.scaleDistance(macro.jitterPx)
         val click = humanizer.humanizeClick(

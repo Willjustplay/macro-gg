@@ -568,16 +568,18 @@ object ResolutionScaler {
         return macro
     }
 
-    /** Broad presets covering Phones (16:9..21:9, HD..QHD+), Tablets (16:10/4:3), Foldables & Emulators/CloudPhones. */
+    /** Broad presets covering Phones (16:9..21:9, HD..QHD+), Tablets (16:10/4:3), Foldables & Emulators/CloudPhones (Redfinger). */
     val DEVICE_PRESETS: List<DevicePreset> = listOf(
+        DevicePreset("Redfinger VIP 16:9 (720×1280)", 720, 1280),
+        DevicePreset("Redfinger 18:9 (720×1440)", 720, 1440),
+        DevicePreset("Redfinger KVIP FHD (1080×1920)", 1080, 1920),
+        DevicePreset("Redfinger 18:9 FHD+ (1080×2160)", 1080, 2160),
         DevicePreset("HP 20:9 (1080×2400)", 1080, 2400),
         DevicePreset("HP 19.5:9 (1080×2340)", 1080, 2340),
         DevicePreset("HP 1.5K (1220×2712)", 1220, 2712),
         DevicePreset("HP QHD+ (1440×3200)", 1440, 3200),
         DevicePreset("HP 21:9 (1080×2520)", 1080, 2520),
         DevicePreset("HD+ 20:9 (720×1600)", 720, 1600),
-        DevicePreset("16:9 FHD (1080×1920)", 1080, 1920),
-        DevicePreset("16:9 HD (720×1280)", 720, 1280),
         DevicePreset("16:9 540p (540×960)", 540, 960),
         DevicePreset("Tablet 16:10 (1600×2560)", 1600, 2560),
         DevicePreset("Tablet 16:10 (1200×1920)", 1200, 1920),

@@ -43,10 +43,13 @@ import com.willjustplay.wjustplayer.data.PlayerStore
 import com.willjustplay.wjustplayer.ui.PlayerMainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -93,6 +96,7 @@ class PlayerOverlayService : Service() {
         super.onCreate()
         windowManager = getSystemService(WindowManager::class.java)
         PlayerCoordinator.attach(this)
+        activeInstance = this
         refreshScreenSize()
     }
 
@@ -149,6 +153,7 @@ class PlayerOverlayService : Service() {
     }
 
     override fun onDestroy() {
+        if (activeInstance === this) activeInstance = null
         PlayerCoordinator.setOverlayActive(false)
         PlayerCoordinator.setAfkBlackScreenActive(false)
         afkController?.dismiss()
@@ -237,6 +242,40 @@ class PlayerOverlayService : Service() {
         val bottomInset = if (bottomGap > 0) bottomGap else if (real.heightPixels >= real.widthPixels) navFallback else 0
         val rightInset = if (sideGap > 0) sideGap else if (real.widthPixels > real.heightPixels) navFallback else 0
         return Rect(0, statusH, rightInset, bottomInset)
+    }
+
+    /** Measures actual active system bars/cutouts for Calibration Auto-Detect (avoids fake margins on full-screen Redfinger). */
+    private fun detectVisibleSystemBarInsets(): Rect {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val wmInsets = windowManager.currentWindowMetrics.windowInsets
+            val vis = wmInsets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+            if (vis.left > 0 || vis.top > 0 || vis.right > 0 || vis.bottom > 0) {
+                return Rect(vis.left, vis.top, vis.right, vis.bottom)
+            }
+            val cut = wmInsets.getInsetsIgnoringVisibility(WindowInsets.Type.displayCutout())
+            return Rect(cut.left, cut.top, cut.right, cut.bottom)
+        }
+        val real = DisplayMetrics()
+        val usable = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        windowManager.defaultDisplay.getRealMetrics(real)
+        @Suppress("DEPRECATION")
+        windowManager.defaultDisplay.getMetrics(usable)
+        val bottomGap = (real.heightPixels - usable.heightPixels).coerceAtLeast(0)
+        val sideGap = (real.widthPixels - usable.widthPixels).coerceAtLeast(0)
+        val cutTop = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching { windowManager.defaultDisplay.cutout?.safeInsetTop ?: 0 }.getOrDefault(0)
+        } else 0
+        val cutLeft = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching { windowManager.defaultDisplay.cutout?.safeInsetLeft ?: 0 }.getOrDefault(0)
+        } else 0
+        val cutRight = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching { windowManager.defaultDisplay.cutout?.safeInsetRight ?: 0 }.getOrDefault(0)
+        } else 0
+        val cutBottom = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching { windowManager.defaultDisplay.cutout?.safeInsetBottom ?: 0 }.getOrDefault(0)
+        } else 0
+        return Rect(cutLeft, cutTop, maxOf(sideGap, cutRight), maxOf(bottomGap, cutBottom))
     }
 
     private fun refreshScreenSize() {
@@ -1045,7 +1084,7 @@ class PlayerOverlayService : Service() {
             ).apply { bottomMargin = dp(7) }
         }
         toolRow.addView(miniBtn("🔍 Deteksi Notch", "#0369A1", marginEndDp = 5) {
-            val r = readSystemBarInsets()
+            val r = detectVisibleSystemBarInsets()
             draft = draft.copy(
                 enabled = true,
                 insetLeft = r.left,
@@ -1126,7 +1165,7 @@ class PlayerOverlayService : Service() {
             initialRight = cur.insetRight,
             initialBottom = cur.insetBottom,
             onDetectNotch = {
-                val r = readSystemBarInsets()
+                val r = detectVisibleSystemBarInsets()
                 intArrayOf(r.left, r.top, r.right, r.bottom)
             },
             onSave = { inL, inT, inR, inB ->
@@ -1181,12 +1220,86 @@ class PlayerOverlayService : Service() {
         }
     }
 
+    private fun enablePassThroughForOverlappingWindows(
+        minX: Int,
+        minY: Int,
+        maxX: Int,
+        maxY: Int
+    ): List<Pair<View, Int>> {
+        val candidates = listOfNotNull(controlBarView, logOverlayView, hiddenBubbleView)
+        if (candidates.isEmpty()) return emptyList()
+        val toggled = ArrayList<Pair<View, Int>>(2)
+        val loc = IntArray(2)
+        val pad = 12
+        for (v in candidates) {
+            if (!v.isAttachedToWindow || v.visibility != View.VISIBLE || v.width <= 0 || v.height <= 0) continue
+            val lp = v.layoutParams as? WindowManager.LayoutParams ?: continue
+            if ((lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0) continue
+            v.getLocationOnScreen(loc)
+            val l = loc[0] - pad
+            val t = loc[1] - pad
+            val r = loc[0] + v.width + pad
+            val b = loc[1] + v.height + pad
+            if (maxX >= l && minX <= r && maxY >= t && minY <= b) {
+                val origFlags = lp.flags
+                lp.flags = origFlags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                runCatching { windowManager.updateViewLayout(v, lp) }.onSuccess {
+                    toggled += v to origFlags
+                }
+            }
+        }
+        return toggled
+    }
+
+    private fun restorePassThroughWindows(toggled: List<Pair<View, Int>>) {
+        for ((v, origFlags) in toggled) {
+            if (!v.isAttachedToWindow) continue
+            val lp = v.layoutParams as? WindowManager.LayoutParams ?: continue
+            lp.flags = origFlags
+            runCatching { windowManager.updateViewLayout(v, lp) }
+        }
+    }
+
     companion object {
         private const val CHANNEL_ID = "wjust_player_overlay_ch"
         private const val NOTIF_ID = 4102
         const val ACTION_START = "com.willjustplay.wjustplayer.action.START_OVERLAY"
         const val ACTION_STOP = "com.willjustplay.wjustplayer.action.STOP_OVERLAY"
         const val ACTION_OPEN_CALIBRATION = "com.willjustplay.wjustplayer.action.OPEN_CALIBRATION"
+
+        @Volatile
+        private var activeInstance: PlayerOverlayService? = null
+
+        /**
+         * Ensures synthetic gestures landing beneath the floating Player bar or log console pass
+         * straight through to the game (especially vital on 720×1280 Redfinger screens), with 0ms
+         * overhead whenever the gesture target does not intersect any visible overlay window.
+         */
+        suspend fun <T> withTouchPassthroughIfNeeded(
+            minX: Int,
+            minY: Int,
+            maxX: Int,
+            maxY: Int,
+            block: suspend () -> T
+        ): T {
+            val svc = activeInstance ?: return block()
+            val x1 = minOf(minX, maxX)
+            val y1 = minOf(minY, maxY)
+            val x2 = maxOf(minX, maxX)
+            val y2 = maxOf(minY, maxY)
+            val toggled = withContext(Dispatchers.Main.immediate) {
+                svc.enablePassThroughForOverlappingWindows(x1, y1, x2, y2)
+            }
+            if (toggled.isEmpty()) return block()
+            return try {
+                delay(18L)
+                block()
+            } finally {
+                withContext(NonCancellable + Dispatchers.Main.immediate) {
+                    svc.restorePassThroughWindows(toggled)
+                }
+            }
+        }
 
         fun start(context: Context) {
             val intent = Intent(context, PlayerOverlayService::class.java).apply { action = ACTION_START }

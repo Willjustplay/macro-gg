@@ -92,6 +92,7 @@ class MacroViewModel(private val appContext: Context) : ViewModel() {
         setId: String = ""
     ): Macro {
         val s = settings.value
+        val (sw, sh) = store.currentScreenSize()
         val targetSet = if (setId.isNotBlank()) store.getMacroSetById(setId) else null
         var macro = Macro(
             name = name,
@@ -99,6 +100,8 @@ class MacroViewModel(private val appContext: Context) : ViewModel() {
             loopCount = 1,
             loopDelayMs = 500L,
             jitterPx = s.defaultJitterPx,
+            sourceWidth = sw.coerceAtLeast(0),
+            sourceHeight = sh.coerceAtLeast(0),
             setId = targetSet?.id.orEmpty()
         )
         if (targetSet != null &&

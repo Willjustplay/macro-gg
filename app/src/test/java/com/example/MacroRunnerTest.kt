@@ -35,14 +35,14 @@ class MacroRunnerTest {
         private var frameProvider: () -> Frame? = { null },
         private val templates: Map<String, PreparedTemplate> = emptyMap(),
         private val macrosById: Map<String, Macro> = emptyMap(),
-        private var pixelArgb: Int? = null
+        private var pixelArgb: Int? = null,
+        override val screenWidth: Int = 1080,
+        override val screenHeight: Int = 2400
     ) : MacroRuntime {
         val events = mutableListOf<String>()
         var stopped = false
         var fakeClockMs = 1000L
 
-        override val screenWidth: Int = 1080
-        override val screenHeight: Int = 2400
         override fun isStopped(): Boolean = stopped
         override suspend fun waitIfPaused() {}
         override suspend fun sleep(ms: Long) { fakeClockMs += ms }
@@ -88,7 +88,9 @@ class MacroRunnerTest {
         }
         val rt = FakeRuntime(
             frameProvider = { screen },
-            templates = mapOf("play.png" to PreparedTemplate("play.png", icon))
+            templates = mapOf("play.png" to PreparedTemplate("play.png", icon)),
+            screenWidth = screen.width,
+            screenHeight = screen.height
         )
         val macro = Macro(
             loopCount = 2,

@@ -399,16 +399,12 @@ object MacroBundleCodec {
         if (!isZip) {
             val text = buffered.readBytes().toString(Charsets.UTF_8)
             val macro = json.decodeFromString<Macro>(text)
-            val cloned = macro.copy(
-                id = idGenerator(),
-                originId = macro.originId.ifBlank { macro.id },
-                setId = "",
-                actions = macro.actions.cloneWithRemappedIds(),
-                branches = macro.branches.map { b -> b.copy(actions = b.actions.cloneWithRemappedIds()) },
-                stuckActions = macro.stuckActions.cloneWithRemappedIds(),
-                accountSwitch = macro.accountSwitch.copy(
-                    switchActions = macro.accountSwitch.switchActions.cloneWithRemappedIds()
-                )
+            val cloned = remapImportedMacro(
+                macro = macro,
+                newMacroId = idGenerator(),
+                newSetId = "",
+                macroIdRemap = emptyMap(),
+                idGenerator = idGenerator
             )
             return DecodedBundle(macros = listOf(cloned), scripts = emptyList(), images = emptyMap())
         }
@@ -493,25 +489,12 @@ object MacroBundleCodec {
         val idRemap = HashMap<String, String>()
         rawMacros.forEach { m -> idRemap[m.id] = idGenerator() }
         val remappedMacros = rawMacros.map { m ->
-            fun remapList(list: List<Action>) = list.cloneWithRemappedIds().mapAllActions { a ->
-                when {
-                    a is RunMacroAction && a.targetMacroId in idRemap ->
-                        a.copy(targetMacroId = idRemap[a.targetMacroId]!!)
-                    a is FinishMacroAction && a.targetMacroId in idRemap ->
-                        a.copy(targetMacroId = idRemap[a.targetMacroId]!!)
-                    else -> a
-                }
-            }
-            m.copy(
-                id = idRemap[m.id] ?: idGenerator(),
-                originId = m.originId.ifBlank { m.id },
-                setId = if (m.setId.isNotBlank()) setIdRemap[m.setId].orEmpty() else "",
-                actions = remapList(m.actions),
-                branches = m.branches.map { b -> b.copy(actions = remapList(b.actions)) },
-                stuckActions = remapList(m.stuckActions),
-                accountSwitch = m.accountSwitch.copy(
-                    switchActions = remapList(m.accountSwitch.switchActions)
-                )
+            remapImportedMacro(
+                macro = m,
+                newMacroId = idRemap[m.id] ?: idGenerator(),
+                newSetId = if (m.setId.isNotBlank()) setIdRemap[m.setId].orEmpty() else "",
+                macroIdRemap = idRemap,
+                idGenerator = idGenerator
             )
         }
 
@@ -522,6 +505,60 @@ object MacroBundleCodec {
             macroIcons = macroIcons,
             bundleMeta = bundleMeta,
             macroSets = remappedSets
+        )
+    }
+
+    /**
+     * Remaps all action IDs across a macro using a single unified map (covering main actions,
+     * named branches, stuck watchdog actions, and account-switch actions) while preserving
+     * internal [JumpAction.targetActionId], cross-macro [RunMacroAction]/[FinishMacroAction] links,
+     * and [Macro.actionRemoteControls] key bindings.
+     */
+    private fun remapImportedMacro(
+        macro: Macro,
+        newMacroId: String,
+        newSetId: String,
+        macroIdRemap: Map<String, String>,
+        idGenerator: () -> String
+    ): Macro {
+        val actionIdMap = HashMap<String, String>()
+        for (a in macro.allActionsSequence()) {
+            if (a.id !in actionIdMap) {
+                actionIdMap[a.id] = idGenerator()
+            }
+        }
+        fun remapList(list: List<Action>): List<Action> = list
+            .map { it.withMappedIds(actionIdMap) }
+            .mapAllActions { a ->
+                when {
+                    a is RunMacroAction && a.targetMacroId in macroIdRemap ->
+                        a.copy(targetMacroId = macroIdRemap[a.targetMacroId]!!)
+                    a is FinishMacroAction && a.targetMacroId in macroIdRemap ->
+                        a.copy(targetMacroId = macroIdRemap[a.targetMacroId]!!)
+                    else -> a
+                }
+            }
+        val remappedRemoteControls = if (macro.actionRemoteControls.isEmpty()) {
+            emptyMap()
+        } else {
+            val out = LinkedHashMap<String, ActionRemoteControl>(macro.actionRemoteControls.size)
+            for ((oldActionId, ctrl) in macro.actionRemoteControls) {
+                val mappedId = actionIdMap[oldActionId] ?: oldActionId
+                out[mappedId] = ctrl
+            }
+            out
+        }
+        return macro.copy(
+            id = newMacroId,
+            originId = macro.originId.ifBlank { macro.id },
+            setId = newSetId,
+            actions = remapList(macro.actions),
+            branches = macro.branches.map { b -> b.copy(actions = remapList(b.actions)) },
+            stuckActions = remapList(macro.stuckActions),
+            accountSwitch = macro.accountSwitch.copy(
+                switchActions = remapList(macro.accountSwitch.switchActions)
+            ),
+            actionRemoteControls = remappedRemoteControls
         )
     }
 

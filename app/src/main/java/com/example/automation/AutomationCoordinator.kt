@@ -2009,10 +2009,16 @@ object AutomationCoordinator {
         override suspend fun waitIfPaused() = waitIfPausedFn()
         override suspend fun sleep(ms: Long) = sleepFn(ms)
         override suspend fun click(x: Int, y: Int, durationMs: Long): Boolean =
-            MacroAccessibilityService.dispatchClick(x.toFloat(), y.toFloat(), durationMs)
+            FloatingOverlayService.withTouchPassthroughIfNeeded(x, y, x, y) {
+                MacroAccessibilityService.dispatchClick(x.toFloat(), y.toFloat(), durationMs)
+            }
 
         override suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): Boolean =
-            MacroAccessibilityService.dispatchSwipe(x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(), durationMs)
+            FloatingOverlayService.withTouchPassthroughIfNeeded(
+                minOf(x1, x2), minOf(y1, y2), maxOf(x1, x2), maxOf(y1, y2)
+            ) {
+                MacroAccessibilityService.dispatchSwipe(x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(), durationMs)
+            }
 
         override suspend fun swipeCurved(
             x1: Int,
@@ -2022,15 +2028,47 @@ object AutomationCoordinator {
             x2: Int,
             y2: Int,
             durationMs: Long
-        ): Boolean = MacroAccessibilityService.dispatchCurvedSwipe(
-            x1.toFloat(), y1.toFloat(), cx.toFloat(), cy.toFloat(), x2.toFloat(), y2.toFloat(), durationMs
-        )
+        ): Boolean = FloatingOverlayService.withTouchPassthroughIfNeeded(
+            minOf(x1, cx, x2), minOf(y1, cy, y2), maxOf(x1, cx, x2), maxOf(y1, cy, y2)
+        ) {
+            MacroAccessibilityService.dispatchCurvedSwipe(
+                x1.toFloat(), y1.toFloat(), cx.toFloat(), cy.toFloat(), x2.toFloat(), y2.toFloat(), durationMs
+            )
+        }
 
-        override suspend fun zoom(cx: Int, cy: Int, zoomIn: Boolean, distancePx: Int, durationMs: Long): Boolean =
-            MacroAccessibilityService.dispatchZoom(cx.toFloat(), cy.toFloat(), zoomIn, distancePx, durationMs)
+        override suspend fun zoom(cx: Int, cy: Int, zoomIn: Boolean, distancePx: Int, durationMs: Long): Boolean {
+            val reach = (distancePx.coerceIn(80, 900) / 2) + 12
+            return FloatingOverlayService.withTouchPassthroughIfNeeded(
+                cx - reach, cy - reach, cx + reach, cy + reach
+            ) {
+                MacroAccessibilityService.dispatchZoom(cx.toFloat(), cy.toFloat(), zoomIn, distancePx, durationMs)
+            }
+        }
 
-        override suspend fun playRecordedGesture(gesture: RecordedGesture, speed: Float): Boolean =
-            MacroAccessibilityService.dispatchRecordedGesture(gesture, speed)
+        override suspend fun playRecordedGesture(gesture: RecordedGesture, speed: Float): Boolean {
+            var minX = Int.MAX_VALUE
+            var minY = Int.MAX_VALUE
+            var maxX = Int.MIN_VALUE
+            var maxY = Int.MIN_VALUE
+            for (s in gesture.strokes) {
+                var i = 0
+                while (i + 1 < s.points.size) {
+                    val px = s.points[i]
+                    val py = s.points[i + 1]
+                    if (px < minX) minX = px
+                    if (py < minY) minY = py
+                    if (px > maxX) maxX = px
+                    if (py > maxY) maxY = py
+                    i += 2
+                }
+            }
+            if (minX > maxX || minY > maxY) {
+                return MacroAccessibilityService.dispatchRecordedGesture(gesture, speed)
+            }
+            return FloatingOverlayService.withTouchPassthroughIfNeeded(minX, minY, maxX, maxY) {
+                MacroAccessibilityService.dispatchRecordedGesture(gesture, speed)
+            }
+        }
 
         override suspend fun exitApp(
             mode: ExitAppMode,
@@ -2171,8 +2209,8 @@ object AutomationCoordinator {
             return try {
                 val liveW = screenWidth.coerceAtLeast(1)
                 val liveH = screenHeight.coerceAtLeast(1)
-                val needsAlign = region != null && (bmp.width != liveW || bmp.height != liveH)
-                val bmpRegion = if (region != null && needsAlign) {
+                val sizeMismatch = bmp.width != liveW || bmp.height != liveH
+                val bmpRegion = if (region != null && sizeMismatch) {
                     val sx = bmp.width.toDouble() / liveW.toDouble()
                     val sy = bmp.height.toDouble() / liveH.toDouble()
                     Region(
@@ -2185,7 +2223,7 @@ object AutomationCoordinator {
                     region
                 }
                 val rawBlocks = ScreenTextRecognizer.recognize(bmp, bmpRegion, enhanced = enhanced)
-                if (needsAlign && rawBlocks.isNotEmpty()) {
+                if (sizeMismatch && rawBlocks.isNotEmpty()) {
                     val invX = liveW.toDouble() / bmp.width.coerceAtLeast(1).toDouble()
                     val invY = liveH.toDouble() / bmp.height.coerceAtLeast(1).toDouble()
                     rawBlocks.map { b ->

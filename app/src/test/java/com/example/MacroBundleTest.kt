@@ -171,4 +171,58 @@ class MacroBundleTest {
         assertTrue(com.example.data.CloudSafeStorage.isImportableMacroFile("MACRO.JSON"))
         assertTrue(!com.example.data.CloudSafeStorage.isImportableMacroFile("screenshot.png"))
     }
+
+    @Test
+    fun readBundle_remapsActionRemoteControlsAndSwitchActionsUniformly() {
+        val helper = Macro(
+            id = "helper-sub-1",
+            name = "Login Helper",
+            actions = listOf(ClickAction(id = "h-click", x = 100, y = 200))
+        )
+        val mainClick = ClickAction(id = "main-click-1", x = 360, y = 640)
+        val branchClick = ClickAction(id = "branch-click-1", x = 200, y = 300)
+        val switchRun = RunMacroAction(id = "sw-run-1", targetMacroId = helper.id, targetMacroName = helper.name)
+        val main = Macro(
+            id = "main-rf-1",
+            name = "Redfinger Main",
+            sourceWidth = 720,
+            sourceHeight = 1280,
+            actions = listOf(mainClick),
+            branches = listOf(com.example.data.MacroBranch(id = "br-1", name = "Event", actions = listOf(branchClick))),
+            accountSwitch = com.example.data.AccountSwitchConfig(
+                enabled = true,
+                switchActions = listOf(switchRun)
+            ),
+            actionRemoteControls = mapOf(
+                mainClick.id to com.example.data.ActionRemoteControl(enabled = true, remoteId = "klik_utama"),
+                branchClick.id to com.example.data.ActionRemoteControl(enabled = true, remoteId = "klik_event"),
+                switchRun.id to com.example.data.ActionRemoteControl(enabled = true, remoteId = "panggil_login")
+            )
+        )
+
+        val out = ByteArrayOutputStream()
+        MacroBundleCodec.writeMacroZip(
+            root = main,
+            lookupMacro = { if (it == helper.id) helper else null },
+            loadImage = { null },
+            output = out
+        )
+
+        val decoded = MacroBundleCodec.readBundle(ByteArrayInputStream(out.toByteArray()))
+        assertEquals(2, decoded.macros.size)
+        val importedMain = decoded.macros.first { it.name == "Redfinger Main" }
+        val importedHelper = decoded.macros.first { it.name == "Login Helper" }
+
+        val newMainClickId = importedMain.actions.single().id
+        val newBranchClickId = importedMain.branches.single().actions.single().id
+        val newSwitchRun = importedMain.accountSwitch.switchActions.single() as RunMacroAction
+
+        // Remote controls must remain attached to the freshly remapped action IDs across all containers
+        assertEquals("klik_utama", importedMain.actionRemoteControls[newMainClickId]?.remoteId)
+        assertEquals("klik_event", importedMain.actionRemoteControls[newBranchClickId]?.remoteId)
+        assertEquals("panggil_login", importedMain.actionRemoteControls[newSwitchRun.id]?.remoteId)
+        assertEquals(3, importedMain.actionRemoteControls.size)
+        // RunMacroAction inside accountSwitch.switchActions must stay linked to the remapped helper macro ID
+        assertEquals(importedHelper.id, newSwitchRun.targetMacroId)
+    }
 }

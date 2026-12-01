@@ -988,7 +988,16 @@ fun MacroEditorScreen(
                         onPickTargetOnScreen = { id -> onLaunchTargetPickerOverlay(macro, id) },
                         onPickRegionOnScreen = { id -> onLaunchRegionPickerOverlay(macro, id) },
                         onAddBranchClickTarget = { parentId, slot ->
-                            val newClick = ClickAction(x = screenW / 2, y = screenH / 2, delayAfterMs = 250L)
+                            val (aw, ah) = if (macro.sourceWidth > 0 && macro.sourceHeight > 0) {
+                                if ((macro.sourceWidth > macro.sourceHeight) != (screenW > screenH)) {
+                                    macro.sourceHeight to macro.sourceWidth
+                                } else {
+                                    macro.sourceWidth to macro.sourceHeight
+                                }
+                            } else {
+                                screenW to screenH
+                            }
+                            val newClick = ClickAction(x = aw / 2, y = ah / 2, delayAfterMs = 250L)
                             val updatedMacro = when (editorTab) {
                                 0 -> macro.updateBranchActions(selectedBranchId) { list ->
                                     list.insertInto(ContainerRef(parentId, slot), newClick)
@@ -1057,13 +1066,25 @@ fun MacroEditorScreen(
         )
     }
 
+    val (authorW, authorH) = remember(macro.sourceWidth, macro.sourceHeight, screenW, screenH) {
+        if (macro.sourceWidth > 0 && macro.sourceHeight > 0) {
+            if ((macro.sourceWidth > macro.sourceHeight) != (screenW > screenH)) {
+                macro.sourceHeight to macro.sourceWidth
+            } else {
+                macro.sourceWidth to macro.sourceHeight
+            }
+        } else {
+            screenW to screenH
+        }
+    }
+
     // Add Action Picker Sheet
     addTargetRef?.let { targetRef ->
         AddActionPickerSheet(
             isNested = targetRef.parentId != null,
             onPick = { kind ->
                 val defaultImg = images.firstOrNull()?.name.orEmpty()
-                val rawCreated = kind.create(screenW, screenH, imageName = defaultImg)
+                val rawCreated = kind.create(authorW, authorH, imageName = defaultImg)
                 val created = if (rawCreated is GoToBranchAction) {
                     val suggested = macro.branches.firstOrNull { it.id != selectedBranchId } ?: macro.branches.firstOrNull()
                     if (suggested != null) rawCreated.copy(targetBranchId = suggested.id, targetBranchName = suggested.name)
@@ -1093,8 +1114,8 @@ fun MacroEditorScreen(
             images = images,
             imageFolders = imageFolders,
             lastPickedPixel = lastPickedPixel,
-            screenW = screenW,
-            screenH = screenH,
+            screenW = authorW,
+            screenH = authorH,
             onLaunchCropForAction = { actionId ->
                 editingAction = null
                 onLaunchCropOverlay(macro, actionId)

@@ -3,6 +3,9 @@ package com.example
 import com.example.automation.LogLevel
 import com.example.automation.MacroRunner
 import com.example.automation.MacroRuntime
+import com.example.data.BranchConditionType
+import com.example.data.BranchRouteRule
+import com.example.data.BranchRouterAction
 import com.example.data.ClickAction
 import com.example.data.ColorAction
 import com.example.data.DeviceScreenCalibration
@@ -22,6 +25,7 @@ import com.example.data.SwipeAction
 import com.example.data.TextAction
 import com.example.data.ZoomAction
 import com.example.vision.Frame
+import com.example.vision.MatchResult
 import com.example.vision.OcrBlock
 import com.example.vision.PreparedTemplate
 import kotlinx.coroutines.test.runTest
@@ -788,5 +792,210 @@ class ResolutionAutoScaleTest {
         assertEquals(listOf(560 to 570), sampledColors)
         assertEquals(Region(120, 170, 1000, 1170), ocrRegions.single())
         assertTrue(logs.any { it.contains("Offset (+20, -30)px") })
+    }
+
+    @Test
+    fun imageActionMapsCaptureFrameMatchToLiveScreenCoordinates() = runTest {
+        // Capture frame is 720x1280 while live display is 1080x1920 (1.5x ratio)
+        val frameW = 720
+        val frameH = 1280
+        val liveW = 1080
+        val liveH = 1920
+
+        fun makePattern(w: Int, h: Int): Frame {
+            val px = IntArray(w * h)
+            for (y in 0 until h) {
+                for (x in 0 until w) {
+                    val luma = if ((x / 6 + y / 6) % 2 == 0) 235 else 45
+                    px[y * w + x] = (0xFF shl 24) or (luma shl 16) or (luma shl 8) or luma
+                }
+            }
+            return Frame(w, h, px)
+        }
+
+        val tplFrame = makePattern(48, 48)
+        val tpl = PreparedTemplate("rf_btn.png", tplFrame)
+        val pixels = IntArray(frameW * frameH) { 0xFF101820.toInt() }
+        val placeX = 200
+        val placeY = 400
+        for (y in 0 until tplFrame.height) {
+            for (x in 0 until tplFrame.width) {
+                pixels[(placeY + y) * frameW + (placeX + x)] = tplFrame.pixels[y * tplFrame.width + x]
+            }
+        }
+        val captureFrame = Frame(frameW, frameH, pixels)
+
+        val clicks = mutableListOf<Pair<Int, Int>>()
+        val highlights = mutableListOf<MatchResult>()
+
+        val macro = Macro(
+            id = "rf_frame_mismatch",
+            name = "Redfinger Frame Sync",
+            sourceWidth = 720,
+            sourceHeight = 1280,
+            autoScaleResolution = true,
+            loopCount = 1,
+            loopDelayMs = 0,
+            actions = listOf(
+                ImageAction(
+                    imageName = "rf_btn.png",
+                    threshold = 0.85f,
+                    timeoutMs = 0,
+                    clickOnFound = true,
+                    offsetX = 10, // scaled to +15 on 1080x1920
+                    offsetY = -20, // scaled to -30 on 1080x1920
+                    delayAfterMs = 0
+                )
+            )
+        )
+
+        val runtime = object : MacroRuntime {
+            override val screenWidth: Int = liveW
+            override val screenHeight: Int = liveH
+            override fun isStopped() = false
+            override suspend fun waitIfPaused() {}
+            override suspend fun sleep(ms: Long) {}
+            override suspend fun click(x: Int, y: Int, durationMs: Long): Boolean {
+                clicks += x to y
+                return true
+            }
+            override suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long) = true
+            override suspend fun playRecordedGesture(gesture: RecordedGesture, speed: Float) = true
+            override fun captureFrame(): Frame = captureFrame
+            override fun samplePixelArgb(x: Int, y: Int): Int? = null
+            override fun loadTemplate(name: String): PreparedTemplate? = if (name == "rf_btn.png") tpl else null
+            override fun onMatchFound(match: MatchResult, label: String) { highlights += match }
+            override fun log(level: LogLevel, message: String) {}
+        }
+
+        MacroRunner(runtime).run(macro)
+
+        assertEquals(1, clicks.size)
+        // Frame center = (224, 424) -> Live center = (336, 636) -> + scaled offset (+15, -30) = (351, 606)
+        assertTrue("Expected live X near 351, got ${clicks[0].first}", abs(clicks[0].first - 351) <= 2)
+        assertTrue("Expected live Y near 606, got ${clicks[0].second}", abs(clicks[0].second - 606) <= 2)
+        assertEquals(1, highlights.size)
+        assertTrue("Match highlight should map to live X~300, got ${highlights[0].x}", abs(highlights[0].x - 300) <= 2)
+        assertTrue("Match highlight should map to live Y~600, got ${highlights[0].y}", abs(highlights[0].y - 600) <= 2)
+    }
+
+    @Test
+    fun branchRouterTextRuleScalesRegionToLiveScreenNotCaptureFrame() = runTest {
+        val capturedRegions = mutableListOf<Region?>()
+        val clicks = mutableListOf<Pair<Int, Int>>()
+
+        val macro = Macro(
+            id = "rf_router_text",
+            name = "Router OCR Live Region",
+            sourceWidth = 720,
+            sourceHeight = 1280,
+            autoScaleResolution = true,
+            scaleMode = ResolutionScaleMode.PROPORTIONAL,
+            loopCount = 1,
+            loopDelayMs = 0,
+            branches = listOf(com.example.data.MacroBranch(id = "done", name = "Done")),
+            actions = listOf(
+                BranchRouterAction(
+                    timeoutMs = 0,
+                    rules = listOf(
+                        BranchRouteRule(
+                            label = "Cari OK",
+                            conditionType = BranchConditionType.TEXT,
+                            textQuery = "OK",
+                            region = Region(100, 200, 300, 400),
+                            clickOnFound = true,
+                            targetBranchId = "done"
+                        )
+                    ),
+                    delayAfterMs = 0
+                )
+            )
+        )
+
+        val smallFrame = Frame(720, 1280, IntArray(720 * 1280))
+        val runtime = object : MacroRuntime {
+            override val screenWidth: Int = 1080
+            override val screenHeight: Int = 1920
+            override fun isStopped() = false
+            override suspend fun waitIfPaused() {}
+            override suspend fun sleep(ms: Long) {}
+            override suspend fun click(x: Int, y: Int, durationMs: Long): Boolean {
+                clicks += x to y
+                return true
+            }
+            override suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long) = true
+            override suspend fun playRecordedGesture(gesture: RecordedGesture, speed: Float) = true
+            override fun captureFrame(): Frame = smallFrame
+            override fun samplePixelArgb(x: Int, y: Int): Int? = null
+            override suspend fun recognizeText(region: Region?): List<OcrBlock> {
+                capturedRegions += region
+                return listOf(OcrBlock("OK", 200, 350, 260, 410))
+            }
+            override fun loadTemplate(name: String): PreparedTemplate? = null
+            override fun log(level: LogLevel, message: String) {}
+        }
+
+        MacroRunner(runtime).run(macro)
+
+        // Region (100,200,300,400) from 720x1280 must scale to live 1080x1920 -> (150,300,450,600)
+        assertEquals(Region(150, 300, 450, 600), capturedRegions.single())
+        assertEquals(listOf(230 to 380), clicks)
+    }
+
+    @Test
+    fun redfingerCrossInstanceScalingAndMissingAutoScaleWarnings() = runTest {
+        // 1. Redfinger VIP (720x1280) -> Redfinger KVIP (1080x1920) exact 1.5x mapping
+        val vipMacro = Macro(
+            id = "rf_vip_to_kvip",
+            name = "Redfinger Farm",
+            sourceWidth = 720,
+            sourceHeight = 1280,
+            autoScaleResolution = true,
+            scaleMode = ResolutionScaleMode.ADAPTIVE,
+            loopCount = 1,
+            loopDelayMs = 0,
+            actions = listOf(ClickAction(x = 360, y = 1000, delayAfterMs = 0))
+        )
+        val tKv = ResolutionScaler.forMacro(vipMacro, 1080, 1920)
+        assertEquals(540 to 1500, tKv.scalePoint(360, 1000))
+
+        // 2. Redfinger A (720x1280 full-screen) -> Redfinger B (720x1280 with 96px software nav bar via Calibration)
+        val navBarCal = DeviceScreenCalibration(enabled = true, insetBottom = 96)
+        val tNav = ResolutionScaler.forMacro(vipMacro, 720, 1280, navBarCal)
+        val (nx, ny) = tNav.scalePoint(360, 1280)
+        assertEquals(360, nx)
+        assertTrue("Bottom button must move above 96px nav bar (<= 1184), got $ny", ny <= 1184)
+
+        // 3. Running with autoScaleResolution=false on a smaller Redfinger emits clear diagnostics
+        val warnLogs = mutableListOf<String>()
+        val unscaledBigMacro = Macro(
+            id = "rf_unscaled",
+            name = "Unscaled Macro",
+            sourceWidth = 1080,
+            sourceHeight = 1920,
+            autoScaleResolution = false,
+            loopCount = 1,
+            loopDelayMs = 0,
+            actions = listOf(ClickAction(x = 980, y = 1800, delayAfterMs = 0))
+        )
+        val runtime = object : MacroRuntime {
+            override val screenWidth: Int = 720
+            override val screenHeight: Int = 1280
+            override fun isStopped() = false
+            override suspend fun waitIfPaused() {}
+            override suspend fun sleep(ms: Long) {}
+            override suspend fun click(x: Int, y: Int, durationMs: Long) = true
+            override suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long) = true
+            override suspend fun playRecordedGesture(gesture: RecordedGesture, speed: Float) = true
+            override fun captureFrame(): Frame? = null
+            override fun samplePixelArgb(x: Int, y: Int): Int? = null
+            override fun loadTemplate(name: String): PreparedTemplate? = null
+            override fun log(level: LogLevel, message: String) {
+                if (level == LogLevel.WARN) warnLogs += message
+            }
+        }
+        MacroRunner(runtime).run(unscaledBigMacro)
+        assertTrue("Must warn when Auto-Scale is OFF on mismatched screen size", warnLogs.any { it.contains("Auto-Scale OFF") })
+        assertTrue("Must warn when click exceeds live screen bounds", warnLogs.any { it.contains("di luar layar 720×1280") })
     }
 }
