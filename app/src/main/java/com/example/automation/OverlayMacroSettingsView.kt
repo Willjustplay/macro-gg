@@ -34,6 +34,7 @@ import com.example.data.BranchRouterAction
 import com.example.data.ClickAction
 import com.example.data.ColorAction
 import com.example.data.ContainerRef
+import com.example.data.DeviceScreenCalibration
 import com.example.data.ExitAppAction
 import com.example.data.ExitAppMode
 import com.example.data.FinishMacroAction
@@ -132,6 +133,9 @@ class OverlayMacroSettingsView(
     private val onPickRegionOnScreen: (actionId: String) -> Unit,
     private val onAddBranchClickTargetOnScreen: (parentId: String, slot: Slot, isStuckBranch: Boolean) -> Unit,
     private val onTestAction: (action: Action, dryRun: Boolean, reopenEditActionId: String?, reopenTab: Int, reopenBranchId: String) -> Unit = { _, _, _, _, _ -> },
+    private val onPickCalibrationArea: () -> Unit = {},
+    private val onDetectNotchInsets: () -> IntArray = { intArrayOf(0, 0, 0, 0) },
+    private val onCalibrationChanged: (DeviceScreenCalibration) -> Unit = {},
     private val onClose: () -> Unit
 ) : LinearLayout(context) {
 
@@ -640,7 +644,12 @@ class OverlayMacroSettingsView(
         }
         bodyContainer.addView(scaleModeRow)
 
-        val curTransform = ResolutionScaler.forMacro(macro, screenW, screenH)
+        val curTransform = ResolutionScaler.forMacro(
+            macro,
+            screenW,
+            screenH,
+            store.settings.value.screenCalibration
+        )
         bodyContainer.addView(TextView(context).apply {
             text = if (curTransform.isScaling) "Aktif: ${curTransform.describe()}" else "Layar ini: ${screenW}×${screenH}"
             setTextColor(Color.parseColor(if (curTransform.isScaling) "#22D3EE" else "#94A3B8"))
@@ -665,7 +674,250 @@ class OverlayMacroSettingsView(
             bodyContainer.addView(saveScaleRow)
         }
 
+        buildDeviceCalibrationControls()
+
         return AutoScaleHolders(autoScaleCheck, srcWField, srcHField) { chosenScaleMode }
+    }
+
+    /**
+     * Per-device local screen calibration panel (works even on locked macros without password
+     * and never mutates the macro file).
+     */
+    private fun buildDeviceCalibrationControls() {
+        var draft = store.settings.value.screenCalibration.sanitized()
+
+        val card = LinearLayout(context).apply {
+            orientation = VERTICAL
+            setPadding(dp(8), dp(7), dp(8), dp(7))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0B1325"))
+                cornerRadius = dp(10).toFloat()
+                setStroke(
+                    dp(1),
+                    Color.parseColor(if (draft.hasActiveAdjustment) "#22D3EE" else "#334155")
+                )
+            }
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(6)
+                bottomMargin = dp(6)
+            }
+        }
+
+        card.addView(TextView(context).apply {
+            text = "🎯 Kalibrasi Perangkat Ini (Lokal)"
+            setTextColor(Color.parseColor("#22D3EE"))
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        card.addView(TextView(context).apply {
+            text = "Khusus HP ini saja (tidak mengubah file macro). Perbaiki geser akibat poni/notch, nav-bar, atau beda rasio layar."
+            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 9.8f
+            setPadding(0, dp(2), 0, dp(4))
+        })
+
+        val previewTv = TextView(context).apply {
+            textSize = 10f
+            setPadding(dp(2), dp(2), dp(2), dp(4))
+        }
+        val enableCheck = CheckBox(context).apply {
+            text = "Aktifkan Kalibrasi Perangkat Ini"
+            isChecked = draft.enabled
+            setTextColor(Color.WHITE)
+            textSize = 11f
+        }
+        card.addView(enableCheck)
+        card.addView(previewTv)
+
+        val oxValTv = TextView(context)
+        val oyValTv = TextView(context)
+        val sxValTv = TextView(context)
+        val syValTv = TextView(context)
+        val insetInfoTv = TextView(context).apply {
+            setTextColor(Color.parseColor("#CBD5E1"))
+            textSize = 10f
+            setPadding(dp(2), dp(2), dp(2), dp(4))
+        }
+        val modeBtns = mutableListOf<Pair<ResolutionScaleMode?, TextView>>()
+
+        fun refreshDraftUi() {
+            draft = draft.sanitized()
+            enableCheck.isChecked = draft.enabled
+            (card.background as? GradientDrawable)?.setStroke(
+                dp(1),
+                Color.parseColor(if (draft.hasActiveAdjustment) "#22D3EE" else "#334155")
+            )
+            oxValTv.text = "Geser X: ${if (draft.offsetX >= 0) "+${draft.offsetX}" else "${draft.offsetX}"} px"
+            oyValTv.text = "Geser Y: ${if (draft.offsetY >= 0) "+${draft.offsetY}" else "${draft.offsetY}"} px"
+            sxValTv.text = "Skala X: ${(draft.scaleX * 100f).roundToInt()}%"
+            syValTv.text = "Skala Y: ${(draft.scaleY * 100f).roundToInt()}%"
+            insetInfoTv.text = "Margin Area Game (px): Kiri ${draft.insetLeft} • Atas ${draft.insetTop} • Kanan ${draft.insetRight} • Bawah ${draft.insetBottom}"
+            modeBtns.forEach { (m, tv) ->
+                val sel = draft.scaleModeOverride == m
+                (tv.background as? GradientDrawable)?.setColor(
+                    Color.parseColor(if (sel) "#0284C7" else "#1E293B")
+                )
+            }
+            val t = ResolutionScaler.forMacro(macro, screenW, screenH, draft)
+            previewTv.text = if (draft.hasActiveAdjustment) {
+                "Pratinjau: ${t.describe()}"
+            } else {
+                "Pratinjau: Default (${if (t.isScaling) t.describe() else "${screenW}×${screenH}"})"
+            }
+            previewTv.setTextColor(
+                Color.parseColor(if (draft.hasActiveAdjustment) "#22D3EE" else "#94A3B8")
+            )
+        }
+
+        enableCheck.setOnCheckedChangeListener { _, checked ->
+            if (draft.enabled != checked) {
+                draft = draft.copy(enabled = checked)
+                refreshDraftUi()
+            }
+        }
+
+        // Local scale mode override selector
+        card.addView(TextView(context).apply {
+            text = "Mode Skala Khusus HP Ini:"
+            setTextColor(Color.parseColor("#CBD5E1"))
+            textSize = 10f
+            setPadding(dp(2), dp(2), dp(2), dp(3))
+        })
+        val modeScroll = HorizontalScrollView(context).apply {
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(5)
+            }
+        }
+        val modeRow = LinearLayout(context).apply { orientation = HORIZONTAL }
+        val modeChoices: List<Pair<ResolutionScaleMode?, String>> =
+            listOf(null to "Ikuti Macro") + ResolutionScaleMode.entries.map { it to it.label }
+        modeChoices.forEach { (mode, label) ->
+            val btn = makeBtn(label, "#1E293B", marginEndDp = 4) {
+                draft = draft.copy(
+                    enabled = if (mode != null) true else draft.enabled,
+                    scaleModeOverride = mode
+                )
+                refreshDraftUi()
+            }
+            modeBtns += mode to btn
+            modeRow.addView(btn)
+        }
+        modeScroll.addView(modeRow)
+        card.addView(modeScroll)
+
+        fun buildStepperRow(
+            labelView: TextView,
+            steps: List<Pair<String, () -> Unit>>
+        ): LinearLayout {
+            val row = LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(4)
+                }
+            }
+            labelView.apply {
+                setTextColor(Color.WHITE)
+                textSize = 10.2f
+                layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+            }
+            row.addView(labelView)
+            steps.forEachIndexed { idx, (lbl, action) ->
+                row.addView(
+                    makeBtn(lbl, "#1E293B", marginEndDp = if (idx == steps.lastIndex) 0 else 3) {
+                        action()
+                        refreshDraftUi()
+                    }
+                )
+            }
+            return row
+        }
+
+        card.addView(buildStepperRow(oxValTv, listOf(
+            "-10" to { draft = draft.copy(enabled = true, offsetX = draft.offsetX - 10) },
+            "-1" to { draft = draft.copy(enabled = true, offsetX = draft.offsetX - 1) },
+            "+1" to { draft = draft.copy(enabled = true, offsetX = draft.offsetX + 1) },
+            "+10" to { draft = draft.copy(enabled = true, offsetX = draft.offsetX + 10) }
+        )))
+        card.addView(buildStepperRow(oyValTv, listOf(
+            "-10" to { draft = draft.copy(enabled = true, offsetY = draft.offsetY - 10) },
+            "-1" to { draft = draft.copy(enabled = true, offsetY = draft.offsetY - 1) },
+            "+1" to { draft = draft.copy(enabled = true, offsetY = draft.offsetY + 1) },
+            "+10" to { draft = draft.copy(enabled = true, offsetY = draft.offsetY + 10) }
+        )))
+        card.addView(buildStepperRow(sxValTv, listOf(
+            "-5%" to { draft = draft.copy(enabled = true, scaleX = draft.scaleX - 0.05f) },
+            "-1%" to { draft = draft.copy(enabled = true, scaleX = draft.scaleX - 0.01f) },
+            "+1%" to { draft = draft.copy(enabled = true, scaleX = draft.scaleX + 0.01f) },
+            "+5%" to { draft = draft.copy(enabled = true, scaleX = draft.scaleX + 0.05f) }
+        )))
+        card.addView(buildStepperRow(syValTv, listOf(
+            "-5%" to { draft = draft.copy(enabled = true, scaleY = draft.scaleY - 0.05f) },
+            "-1%" to { draft = draft.copy(enabled = true, scaleY = draft.scaleY - 0.01f) },
+            "+1%" to { draft = draft.copy(enabled = true, scaleY = draft.scaleY + 0.01f) },
+            "+5%" to { draft = draft.copy(enabled = true, scaleY = draft.scaleY + 0.05f) }
+        )))
+
+        // Viewport / notch margins
+        card.addView(insetInfoTv)
+        val insetToolsRow = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(5)
+            }
+        }
+        insetToolsRow.addView(makeBtn("🔍 Deteksi Notch", "#0369A1", marginEndDp = 5) {
+            val ins = onDetectNotchInsets()
+            if (ins.size >= 4) {
+                draft = draft.copy(
+                    enabled = true,
+                    insetLeft = ins[0],
+                    insetTop = ins[1],
+                    insetRight = ins[2],
+                    insetBottom = ins[3]
+                )
+                refreshDraftUi()
+                Toast.makeText(
+                    context,
+                    "Notch/Bar terdeteksi: L${ins[0]} T${ins[1]} R${ins[2]} B${ins[3]}",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        })
+        insetToolsRow.addView(makeBtn("📐 Pilih Area Game", "#0284C7", marginEndDp = 0) {
+            onCalibrationChanged(draft.sanitized())
+            onPickCalibrationArea()
+        })
+        card.addView(insetToolsRow)
+
+        val saveRow = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.END
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(2)
+            }
+        }
+        saveRow.addView(makeBtn("Reset", "#334155", marginEndDp = 6) {
+            draft = DeviceScreenCalibration()
+            refreshDraftUi()
+            onCalibrationChanged(draft)
+            Toast.makeText(context, "Kalibrasi perangkat direset.", Toast.LENGTH_SHORT).show()
+        })
+        saveRow.addView(makeBtn("Simpan Kalibrasi", "#0D9488", marginEndDp = 0) {
+            val clean = draft.sanitized()
+            draft = clean
+            refreshDraftUi()
+            onCalibrationChanged(clean)
+            Toast.makeText(
+                context,
+                if (clean.hasActiveAdjustment) "Kalibrasi disimpan: ${clean.describe()}" else "Kalibrasi disimpan (nonaktif).",
+                Toast.LENGTH_SHORT
+            ).show()
+        })
+        card.addView(saveRow)
+
+        refreshDraftUi()
+        bodyContainer.addView(card)
     }
 
     // ---- TAB 1: Complete Macro Settings ----

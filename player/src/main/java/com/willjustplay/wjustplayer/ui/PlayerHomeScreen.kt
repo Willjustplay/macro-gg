@@ -33,6 +33,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccessibilityNew
 import androidx.compose.material.icons.filled.Bedtime
+import androidx.compose.material.icons.filled.CenterFocusStrong
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.DeleteSweep
@@ -86,6 +87,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.automation.LogLevel
+import com.example.data.DeviceScreenCalibration
 import com.example.data.Macro
 import com.example.data.MacroSecurity
 import com.example.data.MacroSet
@@ -134,6 +136,7 @@ fun PlayerHomeScreen(
     isOverlayActive: Boolean,
     activeMacroId: String,
     nowMs: Long,
+    screenCalibration: DeviceScreenCalibration = DeviceScreenCalibration(),
     resolveLogoPath: (String) -> String?,
     accountKeyFor: (Macro) -> String,
     onOpenAccessibility: () -> Unit,
@@ -150,7 +153,8 @@ fun PlayerHomeScreen(
     onDeleteMacro: (Macro) -> Unit,
     onDeleteMacroSet: (MacroSet, Boolean) -> Unit,
     onOpenStatsAndNotify: () -> Unit = {},
-    onOpenAfkAndSchedule: () -> Unit = {}
+    onOpenAfkAndSchedule: () -> Unit = {},
+    onOpenCalibration: () -> Unit = {}
 ) {
     var expandedSetIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var confirmDeleteMacro by remember { mutableStateOf<Macro?>(null) }
@@ -268,6 +272,27 @@ fun PlayerHomeScreen(
                 }
 
                 Spacer(Modifier.width(6.dp))
+
+                val calActive = screenCalibration.hasActiveAdjustment
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = Color(0xFF22D3EE).copy(alpha = if (calActive) 0.28f else 0.14f),
+                    border = BorderStroke(1.dp, Color(0xFF22D3EE).copy(alpha = if (calActive) 0.85f else 0.35f))
+                ) {
+                    IconButton(
+                        onClick = onOpenCalibration,
+                        modifier = Modifier.size(38.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.CenterFocusStrong,
+                            contentDescription = "Kalibrasi Layar",
+                            tint = Color(0xFF22D3EE),
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+                }
+
+                Spacer(Modifier.width(5.dp))
 
                 Surface(
                     shape = RoundedCornerShape(12.dp),

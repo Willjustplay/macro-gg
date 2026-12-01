@@ -139,6 +139,16 @@ class LocalStore(context: Context) {
     /** Returns the device's current real physical display size (width x height in pixels). */
     fun currentScreenSize(): Pair<Int, Int> {
         return runCatching {
+            val dm = appContext.getSystemService(android.hardware.display.DisplayManager::class.java)
+            val display = dm?.getDisplay(android.view.Display.DEFAULT_DISPLAY)
+            if (display != null) {
+                val metrics = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                display.getRealMetrics(metrics)
+                if (metrics.widthPixels > 0 && metrics.heightPixels > 0) {
+                    return metrics.widthPixels to metrics.heightPixels
+                }
+            }
             val wm = appContext.getSystemService(WindowManager::class.java)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val bounds = wm.maximumWindowMetrics.bounds
@@ -165,6 +175,10 @@ class LocalStore(context: Context) {
     fun saveSettings(settings: AppSettings) {
         prefs.edit().putString(KEY_SETTINGS, json.encodeToString(settings)).apply()
         _settings.value = settings
+    }
+
+    fun saveScreenCalibration(calibration: com.example.data.DeviceScreenCalibration) {
+        saveSettings(_settings.value.copy(screenCalibration = calibration.sanitized()))
     }
 
     // ---- Local Notification Config & Farming Statistics (Never exported in .zip / .wjm) ----

@@ -38,15 +38,20 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.height
+import com.example.data.DeviceScreenCalibration
 import com.example.data.Macro
 import com.example.data.ResolutionScaleMode
 import com.example.data.ResolutionScaler
+import kotlin.math.roundToInt
 
 /**
- * Dedicated passwordless Auto-Scale Resolusi Layar bottom sheet.
+ * Dedicated passwordless Auto-Scale Resolusi Layar + Per-Device Local Calibration bottom sheet.
  * Accessible from the macro list even when [Macro.isLocked] is true so users on ANY device
  * (Phones 16:9..21:9, Tablets 16:10/4:3, Foldables, Emulators, CloudPhones) can adapt scaling
- * freely without unlocking the macro's actions.
+ * and calibrate notch/offset/scale freely without unlocking the macro's actions.
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -54,7 +59,11 @@ fun AutoScaleSettingsSheet(
     macro: Macro,
     screenW: Int,
     screenH: Int,
+    calibration: DeviceScreenCalibration = DeviceScreenCalibration(),
     onSave: (autoScale: Boolean, sourceWidth: Int, sourceHeight: Int, scaleMode: ResolutionScaleMode) -> Unit,
+    onSaveCalibration: (DeviceScreenCalibration) -> Unit = {},
+    onLaunchVisualCalibration: (() -> Unit)? = null,
+    onDetectNotchInsets: (() -> IntArray)? = null,
     onDismiss: () -> Unit
 ) {
     var autoScale by remember(macro.id) { mutableStateOf(macro.autoScaleResolution) }
@@ -65,6 +74,7 @@ fun AutoScaleSettingsSheet(
         mutableStateOf(if (macro.sourceHeight > 0) macro.sourceHeight.toString() else "")
     }
     var scaleMode by remember(macro.id) { mutableStateOf(macro.scaleMode) }
+    var draftCal by remember(calibration) { mutableStateOf(calibration.sanitized()) }
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
@@ -78,13 +88,13 @@ fun AutoScaleSettingsSheet(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
-                "Auto-Scale Resolusi Layar",
+                "Auto-Scale & Kalibrasi Layar",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold
             )
             Text(
                 if (macro.isLocked) {
-                    "Macro '${macro.name}' terkunci — Auto-Scale tetap bebas diatur tanpa sandi untuk menyesuaikan semua jenis layar perangkat."
+                    "Macro '${macro.name}' terkunci — Auto-Scale & Kalibrasi tetap bebas diatur tanpa sandi untuk menyesuaikan layar perangkat ini."
                 } else {
                     "Menyesuaikan klik, swipe, zoom, rekaman, area & deteksi gambar secara otomatis ke semua jenis layar (HP 16:9–21:9, Tablet 16:10/4:3, Foldable, Emulator & CloudPhone)."
                 },
@@ -104,7 +114,28 @@ fun AutoScaleSettingsSheet(
                 sourceHText = sourceHText,
                 onSourceHChange = { sourceHText = it },
                 scaleMode = scaleMode,
-                onScaleModeChange = { scaleMode = it }
+                onScaleModeChange = { scaleMode = it },
+                calibration = draftCal
+            )
+
+            DeviceCalibrationBlock(
+                macro = macro.copy(
+                    sourceWidth = sourceWText.toIntOrNull()?.coerceAtLeast(0) ?: macro.sourceWidth,
+                    sourceHeight = sourceHText.toIntOrNull()?.coerceAtLeast(0) ?: macro.sourceHeight,
+                    autoScaleResolution = autoScale,
+                    scaleMode = scaleMode
+                ),
+                screenW = screenW,
+                screenH = screenH,
+                calibration = draftCal,
+                onCalibrationChange = { draftCal = it.sanitized() },
+                onDetectNotchInsets = onDetectNotchInsets,
+                onLaunchVisualCalibration = onLaunchVisualCalibration?.let { launch ->
+                    {
+                        onSaveCalibration(draftCal.sanitized())
+                        launch()
+                    }
+                }
             )
 
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -113,10 +144,205 @@ fun AutoScaleSettingsSheet(
                     onClick = {
                         val savedW = (sourceWText.toIntOrNull() ?: 0).coerceIn(0, 10000)
                         val savedH = (sourceHText.toIntOrNull() ?: 0).coerceIn(0, 10000)
+                        onSaveCalibration(draftCal.sanitized())
                         onSave(autoScale, savedW, savedH, scaleMode)
                     },
                     modifier = Modifier.weight(1.4f)
-                ) { Text("Simpan Auto-Scale") }
+                ) { Text("Simpan") }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun DeviceCalibrationBlock(
+    macro: Macro,
+    screenW: Int,
+    screenH: Int,
+    calibration: DeviceScreenCalibration,
+    onCalibrationChange: (DeviceScreenCalibration) -> Unit,
+    onDetectNotchInsets: (() -> IntArray)? = null,
+    onLaunchVisualCalibration: (() -> Unit)? = null
+) {
+    val cal = calibration.sanitized()
+    val previewTransform = ResolutionScaler.forMacro(macro, screenW, screenH, cal)
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+        border = if (cal.hasActiveAdjustment) {
+            BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.65f))
+        } else null
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(Modifier.weight(1f).padding(end = 10.dp)) {
+                    Text(
+                        "🎯 Kalibrasi Perangkat Ini (Lokal)",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        "Tersimpan khusus di HP ini saja (tidak mengubah file macro/.wjm). Perbaiki geser akibat poni/notch, nav-bar, atau beda rasio layar.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = cal.enabled,
+                    onCheckedChange = { onCalibrationChange(cal.copy(enabled = it)) }
+                )
+            }
+
+            Text(
+                text = if (cal.hasActiveAdjustment) {
+                    "Aktif: ${previewTransform.describe()}"
+                } else {
+                    "Nonaktif / Default (0 geser, 100% skala)"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = if (cal.hasActiveAdjustment) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Text(
+                "Mode Skala Lokal (Override HP Ini):",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FilterChip(
+                    selected = cal.scaleModeOverride == null,
+                    onClick = { onCalibrationChange(cal.copy(scaleModeOverride = null)) },
+                    label = { Text("Ikuti Macro", style = MaterialTheme.typography.labelSmall) }
+                )
+                ResolutionScaleMode.entries.forEach { m ->
+                    FilterChip(
+                        selected = cal.scaleModeOverride == m,
+                        onClick = { onCalibrationChange(cal.copy(enabled = true, scaleModeOverride = m)) },
+                        label = { Text(m.label, style = MaterialTheme.typography.labelSmall) }
+                    )
+                }
+            }
+
+            CalibrationStepperRow(
+                label = "Geser X: ${if (cal.offsetX >= 0) "+${cal.offsetX}" else "${cal.offsetX}"} px",
+                steps = listOf(
+                    "-10" to { onCalibrationChange(cal.copy(enabled = true, offsetX = cal.offsetX - 10)) },
+                    "-1" to { onCalibrationChange(cal.copy(enabled = true, offsetX = cal.offsetX - 1)) },
+                    "+1" to { onCalibrationChange(cal.copy(enabled = true, offsetX = cal.offsetX + 1)) },
+                    "+10" to { onCalibrationChange(cal.copy(enabled = true, offsetX = cal.offsetX + 10)) }
+                )
+            )
+            CalibrationStepperRow(
+                label = "Geser Y: ${if (cal.offsetY >= 0) "+${cal.offsetY}" else "${cal.offsetY}"} px",
+                steps = listOf(
+                    "-10" to { onCalibrationChange(cal.copy(enabled = true, offsetY = cal.offsetY - 10)) },
+                    "-1" to { onCalibrationChange(cal.copy(enabled = true, offsetY = cal.offsetY - 1)) },
+                    "+1" to { onCalibrationChange(cal.copy(enabled = true, offsetY = cal.offsetY + 1)) },
+                    "+10" to { onCalibrationChange(cal.copy(enabled = true, offsetY = cal.offsetY + 10)) }
+                )
+            )
+            CalibrationStepperRow(
+                label = "Skala X: ${(cal.scaleX * 100f).roundToInt()}%",
+                steps = listOf(
+                    "-5%" to { onCalibrationChange(cal.copy(enabled = true, scaleX = cal.scaleX - 0.05f)) },
+                    "-1%" to { onCalibrationChange(cal.copy(enabled = true, scaleX = cal.scaleX - 0.01f)) },
+                    "+1%" to { onCalibrationChange(cal.copy(enabled = true, scaleX = cal.scaleX + 0.01f)) },
+                    "+5%" to { onCalibrationChange(cal.copy(enabled = true, scaleX = cal.scaleX + 0.05f)) }
+                )
+            )
+            CalibrationStepperRow(
+                label = "Skala Y: ${(cal.scaleY * 100f).roundToInt()}%",
+                steps = listOf(
+                    "-5%" to { onCalibrationChange(cal.copy(enabled = true, scaleY = cal.scaleY - 0.05f)) },
+                    "-1%" to { onCalibrationChange(cal.copy(enabled = true, scaleY = cal.scaleY - 0.01f)) },
+                    "+1%" to { onCalibrationChange(cal.copy(enabled = true, scaleY = cal.scaleY + 0.01f)) },
+                    "+5%" to { onCalibrationChange(cal.copy(enabled = true, scaleY = cal.scaleY + 0.05f)) }
+                )
+            )
+
+            Text(
+                "Margin Area Game / Notch (px): Kiri ${cal.insetLeft} • Atas ${cal.insetTop} • Kanan ${cal.insetRight} • Bawah ${cal.insetBottom}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (onDetectNotchInsets != null) {
+                    OutlinedButton(
+                        onClick = {
+                            val ins = onDetectNotchInsets()
+                            if (ins.size >= 4) {
+                                onCalibrationChange(
+                                    cal.copy(
+                                        enabled = true,
+                                        insetLeft = ins[0],
+                                        insetTop = ins[1],
+                                        insetRight = ins[2],
+                                        insetBottom = ins[3]
+                                    )
+                                )
+                            }
+                        },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text("🔍 Deteksi Notch/Bar", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+                if (onLaunchVisualCalibration != null) {
+                    Button(
+                        onClick = onLaunchVisualCalibration,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text("📐 Pilih Area Game di Layar", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+                OutlinedButton(
+                    onClick = { onCalibrationChange(DeviceScreenCalibration()) },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Text("Reset", style = MaterialTheme.typography.labelSmall)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CalibrationStepperRow(
+    label: String,
+    steps: List<Pair<String, () -> Unit>>
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.weight(1f)
+        )
+        steps.forEach { (stepLabel, onClick) ->
+            OutlinedButton(
+                onClick = onClick,
+                modifier = Modifier.height(32.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                shape = RoundedCornerShape(8.dp)
+            ) {
+                Text(stepLabel, style = MaterialTheme.typography.labelSmall)
             }
         }
     }
@@ -135,7 +361,8 @@ internal fun AutoScaleControlsBlock(
     sourceHText: String,
     onSourceHChange: (String) -> Unit,
     scaleMode: ResolutionScaleMode,
-    onScaleModeChange: (ResolutionScaleMode) -> Unit
+    onScaleModeChange: (ResolutionScaleMode) -> Unit,
+    calibration: DeviceScreenCalibration = DeviceScreenCalibration()
 ) {
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -179,7 +406,8 @@ internal fun AutoScaleControlsBlock(
                         scaleMode = scaleMode
                     ),
                     screenW,
-                    screenH
+                    screenH,
+                    calibration
                 )
 
                 Row(

@@ -26,6 +26,7 @@ import com.example.data.BranchRouterAction
 import com.example.data.CheckVariableAction
 import com.example.data.ClickAction
 import com.example.data.ColorAction
+import com.example.data.DeviceScreenCalibration
 import com.example.data.ExitAppAction
 import com.example.data.ExitAppMode
 import com.example.data.FarmingStatsCalculator
@@ -96,6 +97,8 @@ import kotlin.random.Random
 interface MacroRuntime {
     val screenWidth: Int get() = 1080
     val screenHeight: Int get() = 2400
+    /** Optional per-device local coordinate calibration (offsets, fine scale, notch/game-area margins). */
+    fun screenCalibration(): DeviceScreenCalibration = DeviceScreenCalibration()
     fun isStopped(): Boolean
     suspend fun waitIfPaused()
     suspend fun sleep(ms: Long)
@@ -735,12 +738,19 @@ class MacroRunner(
         runtime.onActiveAccountChanged(0, 0, null)
     }
 
+    private fun scaledTransform(macro: Macro, targetW: Int, targetH: Int): ResolutionScaler.ScreenTransform {
+        val liveW = runtime.screenWidth.coerceAtLeast(1)
+        val liveH = runtime.screenHeight.coerceAtLeast(1)
+        val cal = runtime.screenCalibration().scaledToFrame(liveW, liveH, targetW, targetH)
+        return ResolutionScaler.forMacro(macro, targetW, targetH, cal)
+    }
+
     private suspend fun runInternal(macro: Macro, depth: Int): FlowControl {
         if (depth >= MAX_CHAIN_DEPTH) {
             runtime.log(LogLevel.WARN, "Batas kedalaman macro terhubung ($MAX_CHAIN_DEPTH) tercapai — dihentikan untuk mencegah loop tak hingga.")
             return FlowControl.NEXT
         }
-        val initialTransform = ResolutionScaler.forMacro(macro, runtime.screenWidth, runtime.screenHeight)
+        val initialTransform = scaledTransform(macro, runtime.screenWidth, runtime.screenHeight)
         if (initialTransform.isScaling) {
             runtime.log(LogLevel.INFO, "Auto-Scale '${macro.name}': ${initialTransform.describe()}")
         }
@@ -1454,7 +1464,7 @@ class MacroRunner(
     ): FlowControl {
         val liveW = runtime.screenWidth.coerceAtLeast(4)
         val liveH = runtime.screenHeight.coerceAtLeast(4)
-        val transform = ResolutionScaler.forMacro(macro, liveW, liveH)
+        val transform = scaledTransform(macro, liveW, liveH)
         return when (action) {
             is ClickAction -> {
                 val (sx, sy) = transform.scalePoint(action.x, action.y)
@@ -2115,7 +2125,7 @@ class MacroRunner(
             if (frame != null) {
                 sawFrame = true
                 lastCapturedFrame = frame
-                val frameTransform = ResolutionScaler.forMacro(macro, frame.width, frame.height)
+                val frameTransform = scaledTransform(macro, frame.width, frame.height)
                 val scaledRegion = action.region?.let { frameTransform.scaleRegion(it) }
                 lastScaledRegion = scaledRegion
                 val (frameOffX, frameOffY) = frameTransform.scaleDelta(action.offsetX, action.offsetY)
@@ -2515,7 +2525,7 @@ class MacroRunner(
             macro.aiConfig.enhanceImageDetection &&
             runtime.isAiPluginAvailable()
         ) {
-            val aiFrameTransform = ResolutionScaler.forMacro(macro, aiFrame.width, aiFrame.height)
+            val aiFrameTransform = scaledTransform(macro, aiFrame.width, aiFrame.height)
             val (aiFrameOffX, aiFrameOffY) = aiFrameTransform.scaleDelta(action.offsetX, action.offsetY)
             val aiJitterMargin = aiFrameTransform.scaleDistance(macro.jitterPx)
             val rLeft = lastScaledRegion?.left ?: 0
@@ -2685,7 +2695,7 @@ class MacroRunner(
             }
             runtime.onMatchFound(matched, "$winName $pct%")
             if (runtime.isVisualDebugEnabled() && aiMatchedReason.isBlank()) {
-                val clickTransform = ResolutionScaler.forMacro(macro, runtime.screenWidth, runtime.screenHeight)
+                val clickTransform = scaledTransform(macro, runtime.screenWidth, runtime.screenHeight)
                 runtime.onVisualDebug(
                     VisualDebugEvent.ImageCheck(
                         label = winName.substringAfterLast('/').removeSuffix(".png"),
@@ -2702,7 +2712,7 @@ class MacroRunner(
             }
             markProgress()
             if (action.clickOnFound) {
-                val clickTransform = ResolutionScaler.forMacro(macro, runtime.screenWidth, runtime.screenHeight)
+                val clickTransform = scaledTransform(macro, runtime.screenWidth, runtime.screenHeight)
                 val (ox, oy) = clickTransform.scaleDelta(action.offsetX, action.offsetY)
                 val taps = action.clickCount.coerceIn(1, 50)
                 val intervalMs = action.clickIntervalMs.coerceIn(0L, 5000L)
@@ -2715,7 +2725,7 @@ class MacroRunner(
                 var clickTargetX = matched.centerX + ox
                 var clickTargetY = matched.centerY + oy
                 val altFinder: (Frame, List<BannedZone>) -> SafeScreenTarget? = { freshFrame, globalZones ->
-                    val ft = ResolutionScaler.forMacro(macro, freshFrame.width, freshFrame.height)
+                    val ft = scaledTransform(macro, freshFrame.width, freshFrame.height)
                     val sr = action.region?.let { ft.scaleRegion(it) }
                     val (fOx, fOy) = ft.scaleDelta(action.offsetX, action.offsetY)
                     val freshLocalPresence = if (action.bannedColors.isNotEmpty() && action.bannedMode == BannedImageMode.BLOCK_IF_PRESENT) {
@@ -2810,7 +2820,7 @@ class MacroRunner(
             val reqPct = (action.threshold * 100).toInt()
             val maxPct = (bestScore * 100).toInt()
             if (runtime.isVisualDebugEnabled() && sawFrame) {
-                val dbgTransform = ResolutionScaler.forMacro(macro, runtime.screenWidth, runtime.screenHeight)
+                val dbgTransform = scaledTransform(macro, runtime.screenWidth, runtime.screenHeight)
                 val scanBox = action.region?.let { dbgTransform.scaleRegion(it) }
                     ?: Region(24, 120, (runtime.screenWidth - 24).coerceAtLeast(100), (runtime.screenHeight - 120).coerceAtLeast(100))
                 runtime.onVisualDebug(
@@ -2924,9 +2934,9 @@ class MacroRunner(
             val liveW = runtime.screenWidth.coerceAtLeast(1)
             val liveH = runtime.screenHeight.coerceAtLeast(1)
             val frameTransform = if (frame != null) {
-                ResolutionScaler.forMacro(macro, frame.width, frame.height)
+                scaledTransform(macro, frame.width, frame.height)
             } else {
-                ResolutionScaler.forMacro(macro, liveW, liveH)
+                scaledTransform(macro, liveW, liveH)
             }
             val globalGuard = activeBannedGuardMacro(macro)
             val globalBlockAll = globalGuard != null &&
@@ -3063,7 +3073,7 @@ class MacroRunner(
                     }
                     BranchConditionType.COLOR -> {
                         if (ColorUtil.parseHex(rule.color) == null) continue
-                        val liveTransform = ResolutionScaler.forMacro(macro, liveW, liveH)
+                        val liveTransform = scaledTransform(macro, liveW, liveH)
                         val (liveX, liveY) = liveTransform.scalePoint(rule.x, rule.y)
                         val sampled = if (frame != null) {
                             val (fx, fy) = ColorUtil.mapScreenPointToBitmap(
@@ -3384,7 +3394,7 @@ class MacroRunner(
         ): TrackHit? {
             if (rRight <= rLeft || rBottom <= rTop) return null
             val effThreshold = minScoreOverride ?: threshold
-            val frameTransform = ResolutionScaler.forMacro(macroRef, frame.width, frame.height)
+            val frameTransform = scaledTransform(macroRef, frame.width, frame.height)
             val macroKey = "${macroRef.id}@${frame.width}x${frame.height}"
             val order = IntArray(variants.size) { i -> (lastWinnerIdx + i) % variants.size }
 
@@ -3644,7 +3654,7 @@ class MacroRunner(
             allowMultiScale: Boolean,
             preferWaitForMotion: Boolean
         ): TrackHit? {
-            val ft = ResolutionScaler.forMacro(macro, frame.width, frame.height)
+            val ft = scaledTransform(macro, frame.width, frame.height)
             val region = action.region?.let { ft.scaleRegion(it) }
             val fullLeft = (region?.left ?: 0).coerceIn(0, frame.width)
             val fullTop = (region?.top ?: 0).coerceIn(0, frame.height)
@@ -3837,7 +3847,7 @@ class MacroRunner(
         }
 
         suspend fun performInteraction(aimX: Int, aimY: Int, sw: Int, sh: Int, hit: TrackHit): Boolean {
-            val clickTransform = ResolutionScaler.forMacro(macro, sw, sh)
+            val clickTransform = scaledTransform(macro, sw, sh)
             val (ox, oy) = clickTransform.scaleDelta(action.offsetX, action.offsetY)
             val gx = (aimX + ox).coerceIn(1, (sw - 2).coerceAtLeast(1))
             val gy = (aimY + oy).coerceIn(1, (sh - 2).coerceAtLeast(1))
@@ -3947,7 +3957,7 @@ class MacroRunner(
             }
 
             val leadMs = action.leadPredictionMs.coerceIn(0L, 400L)
-            val initTransform = ResolutionScaler.forMacro(macro, firstFrameW, firstFrameH)
+            val initTransform = scaledTransform(macro, firstFrameW, firstFrameH)
             val maxLeadPx = max(140, initTransform.scaleDistance(action.trackRadiusPx.coerceIn(60, 1200)))
 
             // Phase 2: Optional 2nd frame sample to measure live velocity (vx, vy) for lead prediction
@@ -4096,7 +4106,7 @@ class MacroRunner(
         maxDurationMs: Long,
         depth: Int
     ): FlowControl {
-        val transform = ResolutionScaler.forMacro(macro, runtime.screenWidth, runtime.screenHeight)
+        val transform = scaledTransform(macro, runtime.screenWidth, runtime.screenHeight)
         val (sx, sy) = transform.scalePoint(action.x, action.y)
         val deadline = runtime.nowMs() + action.timeoutMs.coerceAtLeast(0L)
         var matched = false
@@ -4155,7 +4165,7 @@ class MacroRunner(
     ): FlowControl {
         val liveW = runtime.screenWidth.coerceAtLeast(4)
         val liveH = runtime.screenHeight.coerceAtLeast(4)
-        val transform = ResolutionScaler.forMacro(macro, liveW, liveH)
+        val transform = scaledTransform(macro, liveW, liveH)
         val scaledRegion = action.region?.let { transform.scaleRegion(it) }
         val deadline = runtime.nowMs() + action.timeoutMs.coerceAtLeast(0L)
         var lastOutcome = TextConditionEvaluator.evaluate(action, emptyList())
@@ -4642,7 +4652,7 @@ class MacroRunner(
         jitterMarginPx: Int = 0
     ): BannedZone? {
         if (guardMacro == null || guardMacro.bannedColors.isEmpty()) return null
-        val gTransform = ResolutionScaler.forMacro(guardMacro, frame.width, frame.height)
+        val gTransform = scaledTransform(guardMacro, frame.width, frame.height)
         val gAvoidPx = gTransform.scaleDistance(guardMacro.bannedAvoidRadiusPx.coerceAtLeast(0))
         val boxHit = detectBannedColorHitNearArea(
             guardMacro.bannedColors, frame, gTransform, gAvoidPx,
@@ -4701,7 +4711,7 @@ class MacroRunner(
         if (cachedPresenceFrameRef === frame && cachedPresenceGuardKey == key) {
             return cachedPresenceHit
         }
-        val guardTransform = ResolutionScaler.forMacro(guardMacro, frame.width, frame.height)
+        val guardTransform = scaledTransform(guardMacro, frame.width, frame.height)
         val avoidPx = guardTransform.scaleDistance(guardMacro.bannedAvoidRadiusPx.coerceAtLeast(0))
 
         var result: BannedZone? = detectBannedColorPresence(colors, frame, guardTransform, avoidPx)
@@ -4748,7 +4758,7 @@ class MacroRunner(
         maxY: Int,
         extraMarginPx: Int = 0
     ): BannedZone? {
-        val guardTransform = ResolutionScaler.forMacro(guardMacro, frame.width, frame.height)
+        val guardTransform = scaledTransform(guardMacro, frame.width, frame.height)
         val avoidPx = guardTransform.scaleDistance(guardMacro.bannedAvoidRadiusPx.coerceAtLeast(0))
 
         // Fast sub-millisecond check for global banned colors first!
@@ -4868,7 +4878,7 @@ class MacroRunner(
     ): List<Pair<String, MatchResult>> {
         val names = guardMacro.bannedImages.map { it.trim() }.filter { it.isNotBlank() }.distinct()
         if (names.isEmpty()) return emptyList()
-        val guardTransform = ResolutionScaler.forMacro(guardMacro, frame.width, frame.height)
+        val guardTransform = scaledTransform(guardMacro, frame.width, frame.height)
         val threshold = guardMacro.bannedThreshold.coerceIn(0.45f, 0.99f).toDouble()
         val found = ArrayList<Pair<String, MatchResult>>()
         for (bName in names) {
@@ -4910,7 +4920,7 @@ class MacroRunner(
                 return cachedBannedZonesFull
             }
             val boxes = detectGlobalBannedBoxes(guardMacro, frame, region = null)
-            val avoidPx = ResolutionScaler.forMacro(guardMacro, frame.width, frame.height)
+            val avoidPx = scaledTransform(guardMacro, frame.width, frame.height)
                 .scaleDistance(guardMacro.bannedAvoidRadiusPx.coerceAtLeast(0))
             val result = if (boxes.isEmpty()) emptyList() else boxes.map { (name, box) -> BannedZone(name, box, avoidPx) }
             cachedBannedFrameRef = frame
@@ -4920,7 +4930,7 @@ class MacroRunner(
         }
         val boxes = detectGlobalBannedBoxes(guardMacro, frame, region)
         if (boxes.isEmpty()) return emptyList()
-        val avoidPx = ResolutionScaler.forMacro(guardMacro, frame.width, frame.height)
+        val avoidPx = scaledTransform(guardMacro, frame.width, frame.height)
             .scaleDistance(guardMacro.bannedAvoidRadiusPx.coerceAtLeast(0))
         return boxes.map { (name, box) -> BannedZone(name, box, avoidPx) }
     }
@@ -5196,7 +5206,7 @@ class MacroRunner(
     ): Boolean {
         val liveW = runtime.screenWidth.coerceAtLeast(4)
         val liveH = runtime.screenHeight.coerceAtLeast(4)
-        val transform = ResolutionScaler.forMacro(macro, liveW, liveH)
+        val transform = scaledTransform(macro, liveW, liveH)
         val legacyJitter = transform.scaleDistance(macro.jitterPx)
         val click = humanizer.humanizeClick(
             x = x,
@@ -5233,7 +5243,7 @@ class MacroRunner(
                 if (callerAlt != null) {
                     val afx = if (frame.width != liveW) ((callerAlt.x.toLong() * frame.width) / liveW).toInt() else callerAlt.x
                     val afy = if (frame.height != liveH) ((callerAlt.y.toLong() * frame.height) / liveH).toInt() else callerAlt.y
-                    val gTransform = ResolutionScaler.forMacro(check.guard, frame.width, frame.height)
+                    val gTransform = scaledTransform(check.guard, frame.width, frame.height)
                     val gAvoidPx = gTransform.scaleDistance(check.guard.bannedAvoidRadiusPx.coerceAtLeast(0))
                     if (findPointBannedZone(afx, afy, check.zones) == null &&
                         detectBannedColorHitNearArea(check.guard.bannedColors, frame, gTransform, gAvoidPx, afx, afy, afx, afy) == null
@@ -5523,7 +5533,7 @@ class MacroRunner(
             VariableOperation.READ_OCR_NUMBER -> {
                 val liveW = runtime.screenWidth.coerceAtLeast(4)
                 val liveH = runtime.screenHeight.coerceAtLeast(4)
-                val transform = ResolutionScaler.forMacro(macro, liveW, liveH)
+                val transform = scaledTransform(macro, liveW, liveH)
                 val scaledRegion = action.region?.let { transform.scaleRegion(it) }
                 val deadline = runtime.nowMs() + action.ocrTimeoutMs.coerceAtLeast(0L)
                 var parsedNumber: Double? = null
@@ -5953,7 +5963,7 @@ class MacroRunner(
 
         val liveW = runtime.screenWidth.coerceAtLeast(4)
         val liveH = runtime.screenHeight.coerceAtLeast(4)
-        val transform = ResolutionScaler.forMacro(macro, liveW, liveH)
+        val transform = scaledTransform(macro, liveW, liveH)
 
         // Step 1: Clone App / Dual App package switching (for CLONE_APP and HYBRID when package differs)
         val shouldSwitchPackage = when (effectiveMethod) {

@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.BitmapFactory
 import android.util.LruCache
 import com.example.data.Action
+import com.example.data.DeviceScreenCalibration
 import com.example.data.FinishMacroAction
 import com.example.data.Macro
 import com.example.data.MacroBundleCodec
@@ -29,7 +30,8 @@ import java.io.InputStream
  * Capabilities:
  * - Imports ONLY AES-256-GCM encrypted `.wjm` bundles via [MacroBundleCodec.readEncryptedWjm].
  * - Enforces single-use (1× import) tokens, expiry deadlines, overwrite stacking, and monotonic clock watermark.
- * - Allows toggling passive sub-macro ON/OFF and deleting imported macros/sets.
+ * - Allows toggling passive sub-macro ON/OFF, per-device local screen calibration (without modifying `.wjm` macros),
+ *   and deleting imported macros/sets.
  * - Intentionally omits ALL macro creation, action editing, settings modification, image management, and export APIs.
  */
 class PlayerStore private constructor(context: Context) {
@@ -64,6 +66,9 @@ class PlayerStore private constructor(context: Context) {
 
     private val _macroSets = MutableStateFlow<List<MacroSet>>(emptyList())
     val macroSets: StateFlow<List<MacroSet>> = _macroSets.asStateFlow()
+
+    private val _screenCalibration = MutableStateFlow(loadScreenCalibration())
+    val screenCalibration: StateFlow<DeviceScreenCalibration> = _screenCalibration.asStateFlow()
 
     data class ImportSummary(
         val macrosImported: Int,
@@ -447,9 +452,30 @@ class PlayerStore private constructor(context: Context) {
         }
     }
 
+    private fun loadScreenCalibration(): DeviceScreenCalibration {
+        val raw = prefs.getString(KEY_SCREEN_CALIBRATION, null) ?: return DeviceScreenCalibration()
+        return runCatching {
+            json.decodeFromString<DeviceScreenCalibration>(raw).sanitized()
+        }.getOrDefault(DeviceScreenCalibration())
+    }
+
+    /**
+     * Persists per-device local screen calibration strictly in local player prefs.
+     * Imported encrypted `.wjm` macros are NEVER mutated (tamper signatures remain 100% intact).
+     */
+    fun saveScreenCalibration(calibration: DeviceScreenCalibration): DeviceScreenCalibration {
+        val clean = calibration.sanitized()
+        _screenCalibration.value = clean
+        runCatching {
+            prefs.edit().putString(KEY_SCREEN_CALIBRATION, json.encodeToString(clean)).apply()
+        }
+        return clean
+    }
+
     companion object {
         private const val KEY_MAX_SEEN_EPOCH_MS = "player_max_seen_epoch_ms"
         private const val KEY_CONSUMED_TOKENS = "player_consumed_wjm_tokens_v1"
+        private const val KEY_SCREEN_CALIBRATION = "player_screen_calibration_v1"
         private const val MAX_CACHED_TEMPLATES = 32
         private const val WATERMARK_PERSIST_INTERVAL_MS = 30_000L
 

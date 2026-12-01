@@ -15,7 +15,9 @@ data class AppSettings(
     val dynamicColor: Boolean = false,
     val defaultTapDurationMs: Long = 80L,
     val defaultJitterPx: Int = 3,
-    val showDebugMatchBox: Boolean = true
+    val showDebugMatchBox: Boolean = true,
+    /** Per-device local coordinate calibration (never exported into macro bundles). */
+    val screenCalibration: DeviceScreenCalibration = DeviceScreenCalibration()
 )
 
 data class ImageAsset(

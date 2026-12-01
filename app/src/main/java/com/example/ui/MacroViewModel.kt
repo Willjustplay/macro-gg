@@ -632,6 +632,15 @@ class MacroViewModel(private val appContext: Context) : ViewModel() {
         _messages.tryEmit("Auto-Scale '${updated.name}': $status.")
     }
 
+    fun updateScreenCalibration(calibration: com.example.data.DeviceScreenCalibration) {
+        val clean = calibration.sanitized()
+        store.saveScreenCalibration(clean)
+        _messages.tryEmit(
+            if (clean.hasActiveAdjustment) "Kalibrasi perangkat disimpan: ${clean.describe()}"
+            else "Kalibrasi perangkat dimatikan / direset."
+        )
+    }
+
     fun importFromUri(uri: Uri) {
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {

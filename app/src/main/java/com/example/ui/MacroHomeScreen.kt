@@ -102,6 +102,7 @@ import com.example.data.Macro
 import com.example.data.MacroSecurity
 import com.example.data.MacroSet
 import com.example.data.RecordAction
+import com.example.data.DeviceScreenCalibration
 import com.example.data.ResolutionScaler
 import com.example.data.TextAction
 import com.example.data.allActionsSequence
@@ -123,6 +124,7 @@ fun MacroHomeScreen(
     nowMs: Long,
     screenW: Int,
     screenH: Int,
+    screenCalibration: DeviceScreenCalibration = DeviceScreenCalibration(),
     resolveLogoPath: (String) -> String?,
     onOpenAccessibility: () -> Unit,
     onRequestOverlay: () -> Unit,
@@ -679,6 +681,7 @@ fun MacroHomeScreen(
                         nowMs = nowMs,
                         screenW = screenW,
                         screenH = screenH,
+                        screenCalibration = screenCalibration,
                         logoPath = if (macro.logoImage.isNotBlank()) resolveLogoPath(macro.logoImage) else null,
                         modifier = Modifier.animateItem(),
                         onEdit = { onEditMacro(macro) },
@@ -744,6 +747,7 @@ fun MacroHomeScreen(
                         nowMs = nowMs,
                         screenW = screenW,
                         screenH = screenH,
+                        screenCalibration = screenCalibration,
                         resolveLogoPath = resolveLogoPath,
                         modifier = Modifier.animateItem(),
                         onToggleExpand = {
@@ -865,6 +869,7 @@ fun MacroHomeScreen(
                         nowMs = nowMs,
                         screenW = screenW,
                         screenH = screenH,
+                        screenCalibration = screenCalibration,
                         logoPath = if (macro.logoImage.isNotBlank()) resolveLogoPath(macro.logoImage) else null,
                         modifier = Modifier.animateItem(),
                         onEdit = { onEditMacro(macro) },
@@ -1124,6 +1129,7 @@ private fun MacroSetCard(
     nowMs: Long,
     screenW: Int,
     screenH: Int,
+    screenCalibration: DeviceScreenCalibration = DeviceScreenCalibration(),
     resolveLogoPath: (String) -> String?,
     modifier: Modifier = Modifier,
     onToggleExpand: () -> Unit,
@@ -1402,6 +1408,7 @@ private fun MacroSetCard(
                                 nowMs = nowMs,
                                 screenW = screenW,
                                 screenH = screenH,
+                                screenCalibration = screenCalibration,
                                 logoPath = if (macro.logoImage.isNotBlank()) resolveLogoPath(macro.logoImage) else null,
                                 onEdit = { onEditMacro(macro) },
                                 onLaunchOverlay = { onLaunchMacroOverlay(macro) },
@@ -1594,6 +1601,7 @@ private fun MacroListCard(
     nowMs: Long,
     screenW: Int,
     screenH: Int,
+    screenCalibration: DeviceScreenCalibration = DeviceScreenCalibration(),
     logoPath: String?,
     modifier: Modifier = Modifier,
     onEdit: () -> Unit,
@@ -1633,8 +1641,8 @@ private fun MacroListCard(
     val hasBannedGuard = macro.hasActiveBannedGuard()
     val hasMultiAccount = macro.accountSwitch.enabled
     val hasHumanizer = macro.humanizer.preset != com.example.data.HumanizerPreset.OFF
-    val scaleTransform = remember(macro.sourceWidth, macro.sourceHeight, macro.autoScaleResolution, macro.scaleMode, screenW, screenH) {
-        ResolutionScaler.forMacro(macro, screenW, screenH)
+    val scaleTransform = remember(macro.sourceWidth, macro.sourceHeight, macro.autoScaleResolution, macro.scaleMode, screenW, screenH, screenCalibration) {
+        ResolutionScaler.forMacro(macro, screenW, screenH, screenCalibration)
     }
 
     val effectivelyLocked = MacroSecurity.isEffectivelyLocked(macro, parentSet)
@@ -1821,8 +1829,8 @@ private fun MacroListCard(
                     if (hasBotRemote) {
                         FeatureTag("🤖 ID:${macro.remoteId}", Color(0xFF38BDF8))
                     }
-                    if (scaleTransform.isScaling || effectivelyLocked) {
-                        val scaleTint = if (macro.autoScaleResolution) Color(0xFF06B6D4) else Color(0xFF64748B)
+                    if (scaleTransform.isScaling || effectivelyLocked || screenCalibration.hasActiveAdjustment) {
+                        val scaleTint = if (macro.autoScaleResolution || screenCalibration.hasActiveAdjustment) Color(0xFF06B6D4) else Color(0xFF64748B)
                         Surface(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(6.dp))
@@ -1831,7 +1839,11 @@ private fun MacroListCard(
                             color = scaleTint.copy(alpha = 0.16f)
                         ) {
                             Text(
-                                text = if (macro.autoScaleResolution) "📐 Auto-Scale" else "📐 Scale OFF",
+                                text = when {
+                                    screenCalibration.hasActiveAdjustment -> "🎯 Kalibrasi"
+                                    macro.autoScaleResolution -> "📐 Auto-Scale"
+                                    else -> "📐 Scale OFF"
+                                },
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.SemiBold,
                                 color = scaleTint,

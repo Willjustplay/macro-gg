@@ -532,6 +532,16 @@ object AutomationCoordinator {
         return Triple(rot, w, h)
     }
 
+    fun deviceCalibration(): com.example.data.DeviceScreenCalibration =
+        store?.settings?.value?.screenCalibration ?: com.example.data.DeviceScreenCalibration()
+
+    fun updateDeviceCalibration(calibration: com.example.data.DeviceScreenCalibration): com.example.data.DeviceScreenCalibration {
+        val clean = calibration.sanitized()
+        store?.saveScreenCalibration(clean)
+        ExecutionLogBus.info("🎯 Kalibrasi perangkat disimpan: ${clean.describe()}")
+        return clean
+    }
+
     fun addQuickClickMarker(x: Int, y: Int, screenW: Int = 0, screenH: Int = 0): ClickAction? {
         if (rejectIfActiveMacroLocked()) return null
         val (sw, sh) = resolveScreenSize(screenW, screenH)
@@ -541,7 +551,7 @@ object AutomationCoordinator {
         _activeMode.value = AutomationMode.MACRO
         updateActiveMacro(persist = true) { macro ->
             val base = ResolutionScaler.ensureAuthoringResolution(macro, sw, sh)
-            val t = ResolutionScaler.forMacro(base, sw, sh)
+            val t = ResolutionScaler.forMacro(base, sw, sh, deviceCalibration())
             val (ox, oy) = t.unscalePoint(x, y)
             val action = ClickAction(x = ox, y = oy, durationMs = tapMs, delayAfterMs = 300L)
             created = action
@@ -565,7 +575,7 @@ object AutomationCoordinator {
         _activeMode.value = AutomationMode.MACRO
         updateActiveMacro(persist = true) { macro ->
             val base = ResolutionScaler.ensureAuthoringResolution(macro, sw, sh)
-            val t = ResolutionScaler.forMacro(base, sw, sh)
+            val t = ResolutionScaler.forMacro(base, sw, sh, deviceCalibration())
             val (ox1, oy1) = t.unscalePoint(x1, y1)
             val (ox2, oy2) = t.unscalePoint(x2, y2)
             val action = SwipeAction(x1 = ox1, y1 = oy1, x2 = ox2, y2 = oy2, durationMs = 350L, delayAfterMs = 300L)
@@ -588,7 +598,7 @@ object AutomationCoordinator {
         _activeMode.value = AutomationMode.MACRO
         updateActiveMacro(persist = true) { macro ->
             val base = ResolutionScaler.ensureAuthoringResolution(macro, sw, sh)
-            val t = ResolutionScaler.forMacro(base, sw, sh)
+            val t = ResolutionScaler.forMacro(base, sw, sh, deviceCalibration())
             val storedRegion = region?.let { t.unscaleRegion(it) }
             base.copy(
                 actions = base.actions + ImageAction(
@@ -653,7 +663,7 @@ object AutomationCoordinator {
         _activeMode.value = AutomationMode.MACRO
         updateActiveMacro(persist = true) { macro ->
             val base = ResolutionScaler.ensureAuthoringResolution(macro, sw, sh)
-            val t = ResolutionScaler.forMacro(base, sw, sh)
+            val t = ResolutionScaler.forMacro(base, sw, sh, deviceCalibration())
             val storedRegion = t.unscaleRegion(region)
             base.updateAnyAction(actionId) { a ->
                 when (a) {
@@ -676,7 +686,7 @@ object AutomationCoordinator {
         _activeMode.value = AutomationMode.MACRO
         updateActiveMacro(persist = true) { macro ->
             val base = ResolutionScaler.ensureAuthoringResolution(macro, sw, sh)
-            val t = ResolutionScaler.forMacro(base, sw, sh)
+            val t = ResolutionScaler.forMacro(base, sw, sh, deviceCalibration())
             val storedGestures = gestures.map { t.unscaleRecordedGesture(it) }
             base.copy(actions = base.actions + RecordAction(gestures = storedGestures))
         }
@@ -689,7 +699,7 @@ object AutomationCoordinator {
         _activeMode.value = AutomationMode.MACRO
         updateActiveMacro(persist = true) { macro ->
             val base = ResolutionScaler.ensureAuthoringResolution(macro, sw, sh)
-            val t = ResolutionScaler.forMacro(base, sw, sh)
+            val t = ResolutionScaler.forMacro(base, sw, sh, deviceCalibration())
             val (ox, oy) = t.unscalePoint(cx, cy)
             base.copy(actions = base.actions + ZoomAction(cx = ox, cy = oy, zoomIn = zoomIn))
         }
@@ -733,7 +743,7 @@ object AutomationCoordinator {
         _activeMode.value = AutomationMode.MACRO
         updateActiveMacro(persist = true) { macro ->
             val base = ResolutionScaler.ensureAuthoringResolution(macro, sw, sh)
-            val t = ResolutionScaler.forMacro(base, sw, sh)
+            val t = ResolutionScaler.forMacro(base, sw, sh, deviceCalibration())
             val storedAction = unscaleActionForStorage(t, action)
             base.insertIntoAnyContainer(ref, storedAction, branchId)
         }
@@ -775,7 +785,7 @@ object AutomationCoordinator {
         val (sw, sh) = resolveScreenSize(screenW, screenH)
         updateActiveMacro(persist = true) { macro ->
             val base = ResolutionScaler.ensureAuthoringResolution(macro, sw, sh)
-            val t = ResolutionScaler.forMacro(base, sw, sh)
+            val t = ResolutionScaler.forMacro(base, sw, sh, deviceCalibration())
             val (ax, ay) = if (screenX >= 0 && screenY >= 0) t.unscalePoint(screenX, screenY) else (-1 to -1)
             val entry = com.example.data.BannedColor(
                 colorHex = cleanHex,
@@ -814,7 +824,7 @@ object AutomationCoordinator {
         val (sw, sh) = resolveScreenSize(screenW, screenH)
         updateActiveMacro(persist = true) { macro ->
             val base = ResolutionScaler.ensureAuthoringResolution(macro, sw, sh)
-            val t = ResolutionScaler.forMacro(base, sw, sh)
+            val t = ResolutionScaler.forMacro(base, sw, sh, deviceCalibration())
             val (ax, ay) = if (screenX >= 0 && screenY >= 0) t.unscalePoint(screenX, screenY) else (-1 to -1)
             val entry = com.example.data.BannedColor(
                 colorHex = cleanHex,
@@ -850,7 +860,7 @@ object AutomationCoordinator {
         _activeMode.value = AutomationMode.MACRO
         updateActiveMacro(persist = true) { macro ->
             val base = ResolutionScaler.ensureAuthoringResolution(macro, sw, sh)
-            val t = ResolutionScaler.forMacro(base, sw, sh)
+            val t = ResolutionScaler.forMacro(base, sw, sh, deviceCalibration())
             val (ax, ay) = t.unscalePoint(screenX, screenY)
             base.copy(
                 actions = base.actions + ColorAction(
@@ -870,7 +880,7 @@ object AutomationCoordinator {
         _activeMode.value = AutomationMode.MACRO
         updateActiveMacro(persist = true) { macro ->
             val base = ResolutionScaler.ensureAuthoringResolution(macro, sw, sh)
-            val t = ResolutionScaler.forMacro(base, sw, sh)
+            val t = ResolutionScaler.forMacro(base, sw, sh, deviceCalibration())
             val storedAction = unscaleActionForStorage(t, action)
             val wasEmpty = base.stuckActions.isEmpty()
             base.copy(
@@ -887,7 +897,7 @@ object AutomationCoordinator {
         _activeMode.value = AutomationMode.MACRO
         updateActiveMacro(persist = true) { macro ->
             val base = ResolutionScaler.ensureAuthoringResolution(macro, sw, sh)
-            val t = ResolutionScaler.forMacro(base, sw, sh)
+            val t = ResolutionScaler.forMacro(base, sw, sh, deviceCalibration())
             val storedAction = unscaleActionForStorage(t, action)
             base.copy(
                 accountSwitch = base.accountSwitch.copy(
@@ -939,7 +949,7 @@ object AutomationCoordinator {
         val (sw, sh) = resolveScreenSize(screenW, screenH)
         updateActiveMacro(persist = true) { macro ->
             val base = ResolutionScaler.ensureAuthoringResolution(macro, sw, sh)
-            val t = ResolutionScaler.forMacro(base, sw, sh)
+            val t = ResolutionScaler.forMacro(base, sw, sh, deviceCalibration())
             val (ox, oy) = t.unscalePoint(newX, newY)
             base.updateAnyAction(actionId) { a ->
                 when (a) {
@@ -969,7 +979,7 @@ object AutomationCoordinator {
         val (sw, sh) = resolveScreenSize(screenW, screenH)
         updateActiveMacro(persist = true) { macro ->
             val base = ResolutionScaler.ensureAuthoringResolution(macro, sw, sh)
-            val t = ResolutionScaler.forMacro(base, sw, sh)
+            val t = ResolutionScaler.forMacro(base, sw, sh, deviceCalibration())
             val (ox1, oy1) = t.unscalePoint(screenX1, screenY1)
             val (ox2, oy2) = t.unscalePoint(screenX2, screenY2)
             base.updateAnyAction(actionId) { cur ->
@@ -1994,6 +2004,7 @@ object AutomationCoordinator {
     ): MacroRuntime = object : MacroRuntime {
         override val screenWidth: Int get() = liveScreenSize(fallbackWidth, fallbackHeight).first
         override val screenHeight: Int get() = liveScreenSize(fallbackWidth, fallbackHeight).second
+        override fun screenCalibration(): com.example.data.DeviceScreenCalibration = deviceCalibration()
         override fun isStopped(): Boolean = isStoppedCheck()
         override suspend fun waitIfPaused() = waitIfPausedFn()
         override suspend fun sleep(ms: Long) = sleepFn(ms)

@@ -148,6 +148,9 @@ class FloatingOverlayService : Service() {
     private var targetPickerView: OverlayTargetPickerView? = null
     private var targetPickerSnapshot: Bitmap? = null
 
+    private var calibrationOverlayView: OverlayCalibrationAreaView? = null
+    private var calibrationReopenSettings: Boolean = false
+
     private var markerEditorView: View? = null
     private var markerEditorParams: WindowManager.LayoutParams? = null
 
@@ -310,6 +313,14 @@ class FloatingOverlayService : Service() {
                 )
                 return START_STICKY
             }
+            ACTION_OPEN_CALIBRATION -> {
+                ensureOverlayRunning()
+                mainHandler.postDelayed(
+                    { launchCalibrationAreaPicker(reopenSettings = false) },
+                    200L
+                )
+                return START_STICKY
+            }
         }
         ensureOverlayRunning()
         return START_STICKY
@@ -336,6 +347,16 @@ class FloatingOverlayService : Service() {
                 applySafeOverlayBounds(p, maxWidthDp = 280, maxHeightDp = 380, fixedHeight = false)
                 try { windowManager.updateViewLayout(card, p) } catch (_: Throwable) {}
             }
+        }
+        if (showAllMarkersPreview || focusedMarkerActionId != null) {
+            rebuildTargetMarkers(
+                AutomationCoordinator.activeMacro.value,
+                isRunning = AutomationCoordinator.engineState.value == EngineState.RUNNING
+            )
+        }
+        if (calibrationOverlayView != null) {
+            val reopen = calibrationReopenSettings
+            launchCalibrationAreaPicker(reopenSettings = reopen)
         }
     }
 
@@ -926,6 +947,23 @@ class FloatingOverlayService : Service() {
                     reopenBranchId = reopenBranchId
                 )
             },
+            onPickCalibrationArea = {
+                dismissMacroSettingsPanel()
+                launchCalibrationAreaPicker(reopenSettings = true)
+            },
+            onDetectNotchInsets = {
+                val r = readSystemBarInsets()
+                intArrayOf(r.left, r.top, r.right, r.bottom)
+            },
+            onCalibrationChanged = { cal ->
+                AutomationCoordinator.updateDeviceCalibration(cal)
+                if (showAllMarkersPreview || focusedMarkerActionId != null) {
+                    rebuildTargetMarkers(
+                        AutomationCoordinator.activeMacro.value,
+                        isRunning = AutomationCoordinator.engineState.value == EngineState.RUNNING
+                    )
+                }
+            },
             onClose = { dismissMacroSettingsPanel() }
         )
 
@@ -1116,7 +1154,12 @@ class FloatingOverlayService : Service() {
             return
         }
         val (action, slot) = found
-        val scaleTransform = ResolutionScaler.forMacro(activeMacro, screenWidth, screenHeight)
+        val scaleTransform = ResolutionScaler.forMacro(
+            activeMacro,
+            screenWidth,
+            screenHeight,
+            AutomationCoordinator.deviceCalibration()
+        )
         val ownerBranchId = activeMacro.branchIdOfAction(actionId).orEmpty()
         val branchSuffix = if (ownerBranchId.isNotBlank()) " [${activeMacro.branchDisplayName(ownerBranchId)}]" else ""
         val slotSuffix = when (slot) {
@@ -1562,6 +1605,87 @@ class FloatingOverlayService : Service() {
         if (AutomationCoordinator.engineState.value != EngineState.RUNNING && !isColorSpyVisible) {
             ScreenCaptureService.highFrequencyCapture = false
         }
+        setOverlayChromeVisibility(View.VISIBLE)
+        applyMarkerVisibility()
+    }
+
+    private fun launchCalibrationAreaPicker(reopenSettings: Boolean = false) {
+        dismissCalibrationAreaPicker()
+        if (isOverlayHidden) exitHideButtonsMode()
+        dismissMarkerEditor()
+        refreshScreenSize()
+        calibrationReopenSettings = reopenSettings
+
+        val cur = AutomationCoordinator.deviceCalibration()
+        val overlay = OverlayCalibrationAreaView(
+            context = this,
+            screenWidth = screenWidth,
+            screenHeight = screenHeight,
+            initialLeft = cur.insetLeft,
+            initialTop = cur.insetTop,
+            initialRight = cur.insetRight,
+            initialBottom = cur.insetBottom,
+            onDetectNotch = {
+                val r = readSystemBarInsets()
+                intArrayOf(r.left, r.top, r.right, r.bottom)
+            },
+            onSave = { inL, inT, inR, inB ->
+                val updated = AutomationCoordinator.deviceCalibration().copy(
+                    enabled = true,
+                    insetLeft = inL,
+                    insetTop = inT,
+                    insetRight = inR,
+                    insetBottom = inB
+                )
+                val saved = AutomationCoordinator.updateDeviceCalibration(updated)
+                dismissCalibrationAreaPicker()
+                if (showAllMarkersPreview || focusedMarkerActionId != null) {
+                    rebuildTargetMarkers(
+                        AutomationCoordinator.activeMacro.value,
+                        isRunning = AutomationCoordinator.engineState.value == EngineState.RUNNING
+                    )
+                }
+                Toast.makeText(
+                    this,
+                    "Area game dikalibrasi: ${saved.describe()}",
+                    Toast.LENGTH_SHORT
+                ).show()
+                if (reopenSettings) {
+                    mainHandler.postDelayed({ showMacroSettingsPanel(initialTab = 0) }, 120L)
+                }
+            },
+            onCancel = {
+                dismissCalibrationAreaPicker()
+                if (reopenSettings) {
+                    mainHandler.postDelayed({ showMacroSettingsPanel(initialTab = 0) }, 120L)
+                }
+            }
+        )
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            overlayType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).also { applyFullScreenCutout(it) }
+
+        setOverlayChromeVisibility(View.INVISIBLE)
+        if (safeAddView(overlay, params)) {
+            calibrationOverlayView = overlay
+        } else {
+            dismissCalibrationAreaPicker()
+        }
+    }
+
+    private fun dismissCalibrationAreaPicker() {
+        calibrationOverlayView?.let {
+            try { windowManager.removeView(it) } catch (_: Throwable) {}
+        }
+        calibrationOverlayView = null
+        calibrationReopenSettings = false
         setOverlayChromeVisibility(View.VISIBLE)
         applyMarkerVisibility()
     }
@@ -2446,10 +2570,17 @@ class FloatingOverlayService : Service() {
             return
         }
         refreshScreenSize()
-        val scaleTransform = ResolutionScaler.forMacro(macro, screenWidth, screenHeight)
+        val scaleTransform = ResolutionScaler.forMacro(
+            macro,
+            screenWidth,
+            screenHeight,
+            AutomationCoordinator.deviceCalibration()
+        )
         val markerSize = dp(36)
         val half = markerSize / 2
-        val baseFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+        val baseFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
 
         val allEntries = ArrayList<Pair<Action, Slot?>>().apply {
             collectEnabledWithSlot(macro.actions, out = this)
@@ -2644,9 +2775,9 @@ class FloatingOverlayService : Service() {
             size, size, overlayType(), flags, PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = (cx - half).coerceIn(0, (screenWidth - size).coerceAtLeast(0))
-            y = (cy - half).coerceIn(0, (screenHeight - size).coerceAtLeast(0))
-        }
+            x = (cx - half).coerceIn(-half, (screenWidth - half).coerceAtLeast(0))
+            y = (cy - half).coerceIn(-half, (screenHeight - half).coerceAtLeast(0))
+        }.also { applyFullScreenCutout(it) }
         if (!isRunning) {
             attachMarkerTouch(view, params, half, onTap, onDragging, onDragCommit)
         }
@@ -2666,14 +2797,20 @@ class FloatingOverlayService : Service() {
     ) {
         var initialX = 0
         var initialY = 0
+        var originDx = 0
+        var originDy = 0
         var touchX = 0f
         var touchY = 0f
         var dragged = false
+        val loc = IntArray(2)
         view.setOnTouchListener { _, event ->
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
                     initialX = params.x
                     initialY = params.y
+                    view.getLocationOnScreen(loc)
+                    originDx = loc[0] - params.x
+                    originDy = loc[1] - params.y
                     touchX = event.rawX
                     touchY = event.rawY
                     dragged = false
@@ -2684,15 +2821,23 @@ class FloatingOverlayService : Service() {
                     val dy = (event.rawY - touchY).toInt()
                     if (abs(dx) > 6 || abs(dy) > 6) {
                         dragged = true
-                        params.x = (initialX + dx).coerceIn(0, (screenWidth - half * 2).coerceAtLeast(0))
-                        params.y = (initialY + dy).coerceIn(0, (screenHeight - half * 2).coerceAtLeast(0))
+                        params.x = (initialX + dx).coerceIn(-half, (screenWidth - half).coerceAtLeast(0))
+                        params.y = (initialY + dy).coerceIn(-half, (screenHeight - half).coerceAtLeast(0))
                         try { windowManager.updateViewLayout(view, params) } catch (_: Throwable) {}
-                        onDragging?.invoke(params.x + half, params.y + half)
+                        val cx = (params.x + originDx + half).coerceIn(0, (screenWidth - 1).coerceAtLeast(0))
+                        val cy = (params.y + originDy + half).coerceIn(0, (screenHeight - 1).coerceAtLeast(0))
+                        onDragging?.invoke(cx, cy)
                     }
                     true
                 }
                 MotionEvent.ACTION_UP -> {
-                    if (dragged) onCommit(params.x + half, params.y + half) else onTap()
+                    if (dragged) {
+                        val cx = (params.x + originDx + half).coerceIn(0, (screenWidth - 1).coerceAtLeast(0))
+                        val cy = (params.y + originDy + half).coerceIn(0, (screenHeight - 1).coerceAtLeast(0))
+                        onCommit(cx, cy)
+                    } else {
+                        onTap()
+                    }
                     true
                 }
                 else -> false
@@ -3200,6 +3345,7 @@ class FloatingOverlayService : Service() {
         dismissMacroSettingsPanel()
         dismissCropOverlay()
         dismissTargetPicker()
+        dismissCalibrationAreaPicker()
         dismissTouchRecorder()
         dismissMarkerEditor()
         clearTargetMarkers()
@@ -3231,6 +3377,7 @@ class FloatingOverlayService : Service() {
         const val ACTION_OPEN_RECORDER = "com.example.action.OPEN_RECORDER"
         const val ACTION_PICK_TARGET = "com.example.action.PICK_TARGET"
         const val ACTION_PICK_BANNED_COLOR = "com.example.action.PICK_BANNED_COLOR"
+        const val ACTION_OPEN_CALIBRATION = "com.example.action.OPEN_CALIBRATION"
         const val EXTRA_ADD_TO_MACRO = "add_to_macro"
         const val EXTRA_TARGET_ACTION_ID = "target_action_id"
         const val EXTRA_TARGET_FOLDER = "target_folder"

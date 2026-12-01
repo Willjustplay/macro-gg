@@ -8,25 +8,38 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.provider.Settings
 import android.text.TextUtils
 import android.util.DisplayMetrics
+import android.view.Display
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.WindowInsets
 import android.view.WindowManager
+import android.widget.CheckBox
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
+import com.example.data.DeviceScreenCalibration
+import com.example.data.ResolutionScaleMode
+import com.example.data.ResolutionScaler
 import com.willjustplay.wjustplayer.R
+import com.willjustplay.wjustplayer.data.PlayerStore
 import com.willjustplay.wjustplayer.ui.PlayerMainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -35,16 +48,19 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
  * Play-Only floating control bar for Wjust Player.
- * Contains ONLY playback & safe status controls: Play/Pause, Stop, Hide Bar, Safe Log, Home, Close.
- * Intentionally omits all macro creation, editing, target markers, crop, record, and settings controls.
+ * Contains playback, safe status controls, and local per-device screen calibration
+ * (Play/Pause, Stop, AFK, Calibration, Hide Bar, Safe Log, Home, Close).
+ * Intentionally omits all macro creation, editing, target markers, crop, record, and `.wjm` mutation controls.
  */
 class PlayerOverlayService : Service() {
 
     private lateinit var windowManager: WindowManager
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private var controlBarView: View? = null
     private var controlBarParams: WindowManager.LayoutParams? = null
@@ -55,12 +71,17 @@ class PlayerOverlayService : Service() {
     private var activeAccountBadgeView: TextView? = null
     private var humanBreakBadgeView: TextView? = null
     private var afkBtn: TextView? = null
+    private var calibrationBtn: TextView? = null
     private var afkController: PlayerAfkBlackScreenController? = null
 
     private var hiddenBubbleView: View? = null
+    private var hiddenBubbleParams: WindowManager.LayoutParams? = null
     private var logOverlayView: View? = null
     private var logTextView: TextView? = null
     private var logScrollView: ScrollView? = null
+    private var calibrationPanelView: View? = null
+    private var calibrationAreaView: PlayerCalibrationAreaView? = null
+    private var calibrationReopenPanel: Boolean = false
 
     private var isOverlayHidden = false
     private var screenWidth = 1080
@@ -98,7 +119,33 @@ class PlayerOverlayService : Service() {
             observeCoordinator()
             PlayerCoordinator.setOverlayActive(true)
         }
+        if (intent?.action == ACTION_OPEN_CALIBRATION) {
+            mainHandler.postDelayed({ launchCalibrationAreaPicker(reopenPanel = false) }, 180L)
+        }
         return START_STICKY
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        refreshScreenSize()
+        controlBarView?.let { v ->
+            controlBarParams?.let { p ->
+                p.x = p.x.coerceIn(0, (screenWidth - dp(40)).coerceAtLeast(0))
+                p.y = p.y.coerceIn(0, (screenHeight - dp(40)).coerceAtLeast(0))
+                runCatching { windowManager.updateViewLayout(v, p) }
+            }
+        }
+        hiddenBubbleView?.let { v ->
+            hiddenBubbleParams?.let { p ->
+                p.x = p.x.coerceIn(0, (screenWidth - dp(32)).coerceAtLeast(0))
+                p.y = p.y.coerceIn(0, (screenHeight - dp(32)).coerceAtLeast(0))
+                runCatching { windowManager.updateViewLayout(v, p) }
+            }
+        }
+        if (calibrationAreaView != null) {
+            val reopen = calibrationReopenPanel
+            launchCalibrationAreaPicker(reopenPanel = reopen)
+        }
     }
 
     override fun onDestroy() {
@@ -106,12 +153,15 @@ class PlayerOverlayService : Service() {
         PlayerCoordinator.setAfkBlackScreenActive(false)
         afkController?.dismiss()
         afkController = null
+        dismissCalibrationAreaPicker()
+        dismissCalibrationPanel()
         serviceScope.cancel()
         removeViewSafe(controlBarView)
         removeViewSafe(hiddenBubbleView)
         removeViewSafe(logOverlayView)
         controlBarView = null
         hiddenBubbleView = null
+        hiddenBubbleParams = null
         logOverlayView = null
         super.onDestroy()
     }
@@ -152,10 +202,59 @@ class PlayerOverlayService : Service() {
             WindowManager.LayoutParams.TYPE_PHONE
         }
 
+    private fun applyFullScreenCutout(params: WindowManager.LayoutParams) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            params.fitInsetsTypes = 0
+            params.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            params.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+    }
+
+    private fun readSystemBarInsets(): Rect {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val ins = windowManager.currentWindowMetrics.windowInsets.getInsetsIgnoringVisibility(
+                WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+            )
+            return Rect(ins.left, ins.top, ins.right, ins.bottom)
+        }
+        val real = DisplayMetrics()
+        val usable = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        windowManager.defaultDisplay.getRealMetrics(real)
+        @Suppress("DEPRECATION")
+        windowManager.defaultDisplay.getMetrics(usable)
+
+        val statusResId = resources.getIdentifier("status_bar_height", "dimen", "android")
+        val statusH = if (statusResId > 0) resources.getDimensionPixelSize(statusResId) else dp(28)
+        val navResId = resources.getIdentifier("navigation_bar_height", "dimen", "android")
+        val navFallback = if (navResId > 0) resources.getDimensionPixelSize(navResId) else dp(48)
+
+        val bottomGap = (real.heightPixels - usable.heightPixels).coerceAtLeast(0)
+        val sideGap = (real.widthPixels - usable.widthPixels).coerceAtLeast(0)
+        val bottomInset = if (bottomGap > 0) bottomGap else if (real.heightPixels >= real.widthPixels) navFallback else 0
+        val rightInset = if (sideGap > 0) sideGap else if (real.widthPixels > real.heightPixels) navFallback else 0
+        return Rect(0, statusH, rightInset, bottomInset)
+    }
+
     private fun refreshScreenSize() {
+        val dm = runCatching { getSystemService(DisplayManager::class.java) }.getOrNull()
+        val display = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+        if (display != null) {
+            val metrics = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            display.getRealMetrics(metrics)
+            if (metrics.widthPixels > 0 && metrics.heightPixels > 0) {
+                screenWidth = metrics.widthPixels
+                screenHeight = metrics.heightPixels
+                return
+            }
+        }
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val b = windowManager.maximumWindowMetrics.bounds
+                val b = windowManager.currentWindowMetrics.bounds
                 screenWidth = b.width().coerceAtLeast(1)
                 screenHeight = b.height().coerceAtLeast(1)
             } else {
@@ -330,6 +429,12 @@ class PlayerOverlayService : Service() {
         afkBtn = btnAfk
         row.addView(btnAfk)
 
+        val btnCal = makeBtn("🎯", if (PlayerCoordinator.deviceCalibration().hasActiveAdjustment) "#0891B2" else "#1E293B") {
+            toggleCalibrationPanel()
+        }
+        calibrationBtn = btnCal
+        row.addView(btnCal)
+
         row.addView(makeBtn("👁", "#475569") {
             enterHideButtonsMode()
         })
@@ -424,6 +529,7 @@ class PlayerOverlayService : Service() {
     private fun enterHideButtonsMode() {
         if (isOverlayHidden) return
         isOverlayHidden = true
+        dismissCalibrationPanel()
         controlBarView?.visibility = View.GONE
         logOverlayView?.visibility = View.GONE
 
@@ -481,6 +587,7 @@ class PlayerOverlayService : Service() {
         }
         if (safeAddView(bubble, params)) {
             hiddenBubbleView = bubble
+            hiddenBubbleParams = params
         } else {
             exitHideButtonsMode()
         }
@@ -490,6 +597,7 @@ class PlayerOverlayService : Service() {
         isOverlayHidden = false
         removeViewSafe(hiddenBubbleView)
         hiddenBubbleView = null
+        hiddenBubbleParams = null
         controlBarView?.visibility = View.VISIBLE
         logOverlayView?.visibility = View.VISIBLE
     }
@@ -702,6 +810,375 @@ class PlayerOverlayService : Service() {
                 renderLogs(list)
             }
         }
+        serviceScope.launch {
+            PlayerStore.get(this@PlayerOverlayService).screenCalibration.collectLatest { cal ->
+                (calibrationBtn?.background as? GradientDrawable)?.setColor(
+                    Color.parseColor(if (cal.hasActiveAdjustment) "#0891B2" else "#1E293B")
+                )
+            }
+        }
+    }
+
+    // ---- In-Overlay Per-Device Calibration Panel & Visual Game Area Picker ----
+
+    private fun toggleCalibrationPanel() {
+        if (calibrationPanelView != null) {
+            dismissCalibrationPanel()
+            return
+        }
+        showCalibrationPanel()
+    }
+
+    private fun dismissCalibrationPanel() {
+        removeViewSafe(calibrationPanelView)
+        calibrationPanelView = null
+    }
+
+    private fun showCalibrationPanel() {
+        dismissCalibrationPanel()
+        refreshScreenSize()
+        var draft = PlayerCoordinator.deviceCalibration().sanitized()
+        val activeMacro = PlayerCoordinator.activeMacro.value
+
+        fun miniBtn(label: String, bgHex: String, marginEndDp: Int = 4, onClick: () -> Unit): TextView =
+            TextView(this).apply {
+                text = label
+                setTextColor(Color.WHITE)
+                textSize = 10.5f
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                setPadding(dp(8), dp(5), dp(8), dp(5))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor(bgHex))
+                    cornerRadius = dp(8).toFloat()
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { if (marginEndDp > 0) marginEnd = dp(marginEndDp) }
+                setOnClickListener { onClick() }
+            }
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#F40B1224"))
+                cornerRadius = dp(16).toFloat()
+                setStroke(dp(1), Color.parseColor("#22D3EE"))
+            }
+            elevation = dp(10).toFloat()
+        }
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(4) }
+        }
+        header.addView(TextView(this).apply {
+            text = "🎯 Kalibrasi Perangkat (Lokal)"
+            setTextColor(Color.parseColor("#22D3EE"))
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        header.addView(TextView(this).apply {
+            text = "✕"
+            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 13f
+            setPadding(dp(8), dp(2), dp(4), dp(2))
+            setOnClickListener { dismissCalibrationPanel() }
+        })
+        root.addView(header)
+
+        val scroll = ScrollView(this)
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        scroll.addView(body)
+
+        body.addView(TextView(this).apply {
+            text = "Khusus HP ini (tidak mengubah file .wjm). Layar: ${screenWidth}×${screenHeight}"
+            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 9.8f
+            setPadding(0, 0, 0, dp(4))
+        })
+
+        val enableCheck = CheckBox(this).apply {
+            text = "Aktifkan Kalibrasi Perangkat Ini"
+            isChecked = draft.enabled
+            setTextColor(Color.WHITE)
+            textSize = 11f
+        }
+        body.addView(enableCheck)
+
+        val previewTv = TextView(this).apply {
+            textSize = 10f
+            setPadding(0, dp(2), 0, dp(5))
+        }
+        body.addView(previewTv)
+
+        val oxTv = TextView(this)
+        val oyTv = TextView(this)
+        val sxTv = TextView(this)
+        val syTv = TextView(this)
+        val insetTv = TextView(this).apply {
+            setTextColor(Color.parseColor("#CBD5E1"))
+            textSize = 9.8f
+            setPadding(0, dp(3), 0, dp(5))
+        }
+        val modeBtns = mutableListOf<Pair<ResolutionScaleMode?, TextView>>()
+
+        fun refreshUi() {
+            draft = draft.sanitized()
+            enableCheck.isChecked = draft.enabled
+            oxTv.text = "Geser X: ${if (draft.offsetX >= 0) "+${draft.offsetX}" else "${draft.offsetX}"} px"
+            oyTv.text = "Geser Y: ${if (draft.offsetY >= 0) "+${draft.offsetY}" else "${draft.offsetY}"} px"
+            sxTv.text = "Skala X: ${(draft.scaleX * 100f).roundToInt()}%"
+            syTv.text = "Skala Y: ${(draft.scaleY * 100f).roundToInt()}%"
+            insetTv.text = "Margin Area Game: Kiri ${draft.insetLeft} • Atas ${draft.insetTop} • Kanan ${draft.insetRight} • Bawah ${draft.insetBottom}"
+            modeBtns.forEach { (m, tv) ->
+                (tv.background as? GradientDrawable)?.setColor(
+                    Color.parseColor(if (draft.scaleModeOverride == m) "#0284C7" else "#1E293B")
+                )
+            }
+            previewTv.text = if (activeMacro != null) {
+                val t = ResolutionScaler.forMacro(activeMacro, screenWidth, screenHeight, draft)
+                "Pratinjau: ${if (t.isScaling) t.describe() else "1:1 (${screenWidth}×${screenHeight})"}"
+            } else if (draft.hasActiveAdjustment) {
+                "Aktif: ${draft.describe()}"
+            } else {
+                "Default (0 geser, 100%)"
+            }
+            previewTv.setTextColor(Color.parseColor(if (draft.hasActiveAdjustment) "#22D3EE" else "#94A3B8"))
+        }
+
+        enableCheck.setOnCheckedChangeListener { _, checked ->
+            if (draft.enabled != checked) {
+                draft = draft.copy(enabled = checked)
+                refreshUi()
+            }
+        }
+
+        body.addView(TextView(this).apply {
+            text = "Mode Skala Khusus HP Ini:"
+            setTextColor(Color.parseColor("#CBD5E1"))
+            textSize = 9.8f
+            setPadding(0, dp(2), 0, dp(3))
+        })
+        val modeScroll = HorizontalScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6) }
+        }
+        val modeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val modeOptions: List<Pair<ResolutionScaleMode?, String>> =
+            listOf(null to "Ikuti Macro") + ResolutionScaleMode.entries.map { it to it.label }
+        modeOptions.forEach { (m, lbl) ->
+            val b = miniBtn(lbl, "#1E293B", marginEndDp = 4) {
+                draft = draft.copy(enabled = if (m != null) true else draft.enabled, scaleModeOverride = m)
+                refreshUi()
+            }
+            modeBtns += m to b
+            modeRow.addView(b)
+        }
+        modeScroll.addView(modeRow)
+        body.addView(modeScroll)
+
+        fun stepperRow(tv: TextView, steps: List<Pair<String, () -> Unit>>): LinearLayout {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(4) }
+            }
+            tv.apply {
+                setTextColor(Color.WHITE)
+                textSize = 10.2f
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            row.addView(tv)
+            steps.forEachIndexed { idx, (lbl, act) ->
+                row.addView(miniBtn(lbl, "#1E293B", marginEndDp = if (idx == steps.lastIndex) 0 else 3) {
+                    act()
+                    refreshUi()
+                })
+            }
+            return row
+        }
+
+        body.addView(stepperRow(oxTv, listOf(
+            "-10" to { draft = draft.copy(enabled = true, offsetX = draft.offsetX - 10) },
+            "-1" to { draft = draft.copy(enabled = true, offsetX = draft.offsetX - 1) },
+            "+1" to { draft = draft.copy(enabled = true, offsetX = draft.offsetX + 1) },
+            "+10" to { draft = draft.copy(enabled = true, offsetX = draft.offsetX + 10) }
+        )))
+        body.addView(stepperRow(oyTv, listOf(
+            "-10" to { draft = draft.copy(enabled = true, offsetY = draft.offsetY - 10) },
+            "-1" to { draft = draft.copy(enabled = true, offsetY = draft.offsetY - 1) },
+            "+1" to { draft = draft.copy(enabled = true, offsetY = draft.offsetY + 1) },
+            "+10" to { draft = draft.copy(enabled = true, offsetY = draft.offsetY + 10) }
+        )))
+        body.addView(stepperRow(sxTv, listOf(
+            "-5%" to { draft = draft.copy(enabled = true, scaleX = draft.scaleX - 0.05f) },
+            "-1%" to { draft = draft.copy(enabled = true, scaleX = draft.scaleX - 0.01f) },
+            "+1%" to { draft = draft.copy(enabled = true, scaleX = draft.scaleX + 0.01f) },
+            "+5%" to { draft = draft.copy(enabled = true, scaleX = draft.scaleX + 0.05f) }
+        )))
+        body.addView(stepperRow(syTv, listOf(
+            "-5%" to { draft = draft.copy(enabled = true, scaleY = draft.scaleY - 0.05f) },
+            "-1%" to { draft = draft.copy(enabled = true, scaleY = draft.scaleY - 0.01f) },
+            "+1%" to { draft = draft.copy(enabled = true, scaleY = draft.scaleY + 0.01f) },
+            "+5%" to { draft = draft.copy(enabled = true, scaleY = draft.scaleY + 0.05f) }
+        )))
+
+        body.addView(insetTv)
+        val toolRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(7) }
+        }
+        toolRow.addView(miniBtn("🔍 Deteksi Notch", "#0369A1", marginEndDp = 5) {
+            val r = readSystemBarInsets()
+            draft = draft.copy(
+                enabled = true,
+                insetLeft = r.left,
+                insetTop = r.top,
+                insetRight = r.right,
+                insetBottom = r.bottom
+            )
+            refreshUi()
+            Toast.makeText(this, "Notch/Bar: L${r.left} T${r.top} R${r.right} B${r.bottom}", Toast.LENGTH_SHORT).show()
+        })
+        toolRow.addView(miniBtn("📐 Pilih Area Game", "#0284C7", marginEndDp = 0) {
+            PlayerCoordinator.updateDeviceCalibration(draft.sanitized())
+            dismissCalibrationPanel()
+            launchCalibrationAreaPicker(reopenPanel = true)
+        })
+        body.addView(toolRow)
+
+        val maxH = (screenHeight * 0.68f).toInt().coerceIn(dp(220), dp(420))
+        root.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, maxH))
+
+        val footer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        footer.addView(miniBtn("Reset", "#334155", marginEndDp = 6) {
+            draft = DeviceScreenCalibration()
+            PlayerCoordinator.updateDeviceCalibration(draft)
+            refreshUi()
+            Toast.makeText(this, "Kalibrasi direset.", Toast.LENGTH_SHORT).show()
+        })
+        footer.addView(miniBtn("Simpan", "#0D9488", marginEndDp = 0) {
+            val saved = PlayerCoordinator.updateDeviceCalibration(draft.sanitized())
+            Toast.makeText(
+                this,
+                if (saved.hasActiveAdjustment) "Kalibrasi disimpan: ${saved.describe()}" else "Kalibrasi dimatikan.",
+                Toast.LENGTH_SHORT
+            ).show()
+            dismissCalibrationPanel()
+        })
+        root.addView(footer)
+
+        refreshUi()
+
+        val panelW = minOf(dp(310), (screenWidth - dp(24)).coerceAtLeast(dp(220)))
+        val params = WindowManager.LayoutParams(
+            panelW,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            overlayType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_DIM_BEHIND,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.CENTER
+            dimAmount = 0.45f
+        }
+        if (safeAddView(root, params)) {
+            calibrationPanelView = root
+        }
+    }
+
+    private fun launchCalibrationAreaPicker(reopenPanel: Boolean = false) {
+        dismissCalibrationAreaPicker()
+        dismissCalibrationPanel()
+        if (isOverlayHidden) exitHideButtonsMode()
+        refreshScreenSize()
+        calibrationReopenPanel = reopenPanel
+
+        val cur = PlayerCoordinator.deviceCalibration()
+        val overlay = PlayerCalibrationAreaView(
+            context = this,
+            screenWidth = screenWidth,
+            screenHeight = screenHeight,
+            initialLeft = cur.insetLeft,
+            initialTop = cur.insetTop,
+            initialRight = cur.insetRight,
+            initialBottom = cur.insetBottom,
+            onDetectNotch = {
+                val r = readSystemBarInsets()
+                intArrayOf(r.left, r.top, r.right, r.bottom)
+            },
+            onSave = { inL, inT, inR, inB ->
+                val updated = PlayerCoordinator.deviceCalibration().copy(
+                    enabled = true,
+                    insetLeft = inL,
+                    insetTop = inT,
+                    insetRight = inR,
+                    insetBottom = inB
+                )
+                val saved = PlayerCoordinator.updateDeviceCalibration(updated)
+                dismissCalibrationAreaPicker()
+                Toast.makeText(this, "Area game dikalibrasi: ${saved.describe()}", Toast.LENGTH_SHORT).show()
+                if (reopenPanel) {
+                    mainHandler.postDelayed({ showCalibrationPanel() }, 120L)
+                }
+            },
+            onCancel = {
+                dismissCalibrationAreaPicker()
+                if (reopenPanel) {
+                    mainHandler.postDelayed({ showCalibrationPanel() }, 120L)
+                }
+            }
+        )
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            overlayType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).also { applyFullScreenCutout(it) }
+
+        controlBarView?.visibility = View.INVISIBLE
+        logOverlayView?.visibility = View.INVISIBLE
+        if (safeAddView(overlay, params)) {
+            calibrationAreaView = overlay
+        } else {
+            dismissCalibrationAreaPicker()
+        }
+    }
+
+    private fun dismissCalibrationAreaPicker() {
+        removeViewSafe(calibrationAreaView)
+        calibrationAreaView = null
+        calibrationReopenPanel = false
+        if (!isOverlayHidden && afkController?.isShowing != true) {
+            controlBarView?.visibility = View.VISIBLE
+            logOverlayView?.visibility = View.VISIBLE
+        }
     }
 
     companion object {
@@ -709,9 +1186,23 @@ class PlayerOverlayService : Service() {
         private const val NOTIF_ID = 4102
         const val ACTION_START = "com.willjustplay.wjustplayer.action.START_OVERLAY"
         const val ACTION_STOP = "com.willjustplay.wjustplayer.action.STOP_OVERLAY"
+        const val ACTION_OPEN_CALIBRATION = "com.willjustplay.wjustplayer.action.OPEN_CALIBRATION"
 
         fun start(context: Context) {
             val intent = Intent(context, PlayerOverlayService::class.java).apply { action = ACTION_START }
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            }
+        }
+
+        fun openCalibration(context: Context) {
+            val intent = Intent(context, PlayerOverlayService::class.java).apply {
+                action = ACTION_OPEN_CALIBRATION
+            }
             runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     context.startForegroundService(intent)

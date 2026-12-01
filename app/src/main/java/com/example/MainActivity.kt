@@ -528,10 +528,36 @@ private fun WjustMacroApp() {
     }
 
     fun screenMetrics(): Pair<Int, Int> {
+        val dm = context.getSystemService(android.hardware.display.DisplayManager::class.java)
+        val display = dm?.getDisplay(android.view.Display.DEFAULT_DISPLAY)
+        if (display != null) {
+            val metrics = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            display.getRealMetrics(metrics)
+            if (metrics.widthPixels > 0 && metrics.heightPixels > 0) {
+                return metrics.widthPixels to metrics.heightPixels
+            }
+        }
         val metrics = DisplayMetrics()
         @Suppress("DEPRECATION")
         (context as? Activity)?.windowManager?.defaultDisplay?.getRealMetrics(metrics)
         return (metrics.widthPixels.takeIf { it > 0 } ?: 1080) to (metrics.heightPixels.takeIf { it > 0 } ?: 2400)
+    }
+
+    fun readSystemBarInsets(): IntArray {
+        val activity = context as? Activity
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && activity != null) {
+            val ins = activity.windowManager.currentWindowMetrics.windowInsets.getInsetsIgnoringVisibility(
+                android.view.WindowInsets.Type.systemBars() or android.view.WindowInsets.Type.displayCutout()
+            )
+            return intArrayOf(ins.left, ins.top, ins.right, ins.bottom)
+        }
+        val statusResId = context.resources.getIdentifier("status_bar_height", "dimen", "android")
+        val statusH = if (statusResId > 0) context.resources.getDimensionPixelSize(statusResId) else 0
+        val navResId = context.resources.getIdentifier("navigation_bar_height", "dimen", "android")
+        val navH = if (navResId > 0) context.resources.getDimensionPixelSize(navResId) else 0
+        val (sw, sh) = screenMetrics()
+        return if (sw > sh) intArrayOf(0, statusH, navH, 0) else intArrayOf(0, statusH, 0, navH)
     }
 
     fun parentSetOf(m: Macro): MacroSet? =
@@ -672,7 +698,10 @@ private fun WjustMacroApp() {
                 snackbarHostState = snackbarHostState,
                 onUpdateMacro = { updated ->
                     val toSave = if (
-                        (updated.actions != editingMacro.actions || updated.stuckActions != editingMacro.stuckActions) &&
+                        (updated.actions != editingMacro.actions ||
+                            updated.branches != editingMacro.branches ||
+                            updated.stuckActions != editingMacro.stuckActions ||
+                            updated.accountSwitch != editingMacro.accountSwitch) &&
                         (updated.sourceWidth <= 0 || updated.sourceHeight <= 0) &&
                         com.example.data.ResolutionScaler.hasCoordinateActions(updated)
                     ) {
@@ -785,6 +814,7 @@ private fun WjustMacroApp() {
                             nowMs = viewModel.effectiveNowMs(),
                             screenW = homeSw,
                             screenH = homeSh,
+                            screenCalibration = settings.screenCalibration,
                             resolveLogoPath = viewModel::macroIconPath,
                             onOpenAccessibility = {
                                 if (permissions.accessibilityEnabled) {
@@ -1198,7 +1228,7 @@ private fun WjustMacroApp() {
             )
         }
 
-        // Passwordless Auto-Scale Settings Sheet (always accessible even when macro is locked)
+        // Passwordless Auto-Scale & Calibration Settings Sheet (always accessible even when macro is locked)
         val scaleMacro = autoScaleSheetMacroId?.let { id -> macros.firstOrNull { it.id == id } }
         if (scaleMacro != null) {
             val (scaleSw, scaleSh) = screenMetrics()
@@ -1206,10 +1236,23 @@ private fun WjustMacroApp() {
                 macro = scaleMacro,
                 screenW = scaleSw,
                 screenH = scaleSh,
+                calibration = settings.screenCalibration,
                 onSave = { enabled, srcW, srcH, mode ->
                     viewModel.updateMacroAutoScale(scaleMacro, enabled, srcW, srcH, mode)
                     autoScaleSheetMacroId = null
                 },
+                onSaveCalibration = { cal ->
+                    viewModel.updateScreenCalibration(cal)
+                },
+                onLaunchVisualCalibration = {
+                    autoScaleSheetMacroId = null
+                    AutomationCoordinator.selectMacro(scaleMacro)
+                    if (Settings.canDrawOverlays(context)) {
+                        (context as? Activity)?.moveTaskToBack(true)
+                    }
+                    launchOverlay(action = FloatingOverlayService.ACTION_OPEN_CALIBRATION)
+                },
+                onDetectNotchInsets = ::readSystemBarInsets,
                 onDismiss = { autoScaleSheetMacroId = null }
             )
         }

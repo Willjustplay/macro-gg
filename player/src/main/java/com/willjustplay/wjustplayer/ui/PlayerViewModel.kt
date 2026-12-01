@@ -8,6 +8,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.data.AccountProfile
+import com.example.data.DeviceScreenCalibration
 import com.example.data.Macro
 import com.example.data.MacroSet
 import com.willjustplay.wjustplayer.data.PlayerAccountStore
@@ -43,6 +44,7 @@ class PlayerViewModel(private val appContext: Context) : ViewModel() {
     val macros: StateFlow<List<Macro>> = store.macros
     val macroSets: StateFlow<List<MacroSet>> = store.macroSets
     val accountsByKey: StateFlow<Map<String, PlayerMacroAccounts>> = accountStore.accountsByKey
+    val screenCalibration: StateFlow<DeviceScreenCalibration> = store.screenCalibration
 
     private val _permissions = MutableStateFlow(PlayerPermissions())
     val permissions: StateFlow<PlayerPermissions> = _permissions.asStateFlow()
@@ -74,6 +76,17 @@ class PlayerViewModel(private val appContext: Context) : ViewModel() {
     fun accountKeyFor(macro: Macro): String = accountStore.keyFor(macro)
 
     fun accountsFor(macro: Macro): List<AccountProfile> = accountStore.getFor(macro).accounts
+
+    fun saveScreenCalibration(calibration: DeviceScreenCalibration) {
+        val saved = store.saveScreenCalibration(calibration)
+        val msg = if (saved.hasActiveAdjustment) {
+            "Kalibrasi perangkat disimpan: ${saved.describe()}"
+        } else {
+            "Kalibrasi perangkat dimatikan / direset."
+        }
+        PlayerSafeLogBus.info(msg)
+        _messages.tryEmit(msg)
+    }
 
     fun saveMacroAccounts(macro: Macro, accounts: List<AccountProfile>) {
         accountStore.saveAccounts(macro, accounts)

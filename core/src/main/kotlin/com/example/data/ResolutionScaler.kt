@@ -1,12 +1,106 @@
 package com.example.data
 
+import kotlinx.serialization.Serializable
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Pure-Kotlin resolution auto-scaling engine so macros authored on ANY screen
+ * Per-device local coordinate calibration applied seamlessly on top of [ResolutionScaler.forMacro]
+ * (and inverted cleanly during authoring/marker placement).
+ *
+ * Stored strictly locally on each device — never exported into `.zip`/`.wjm` bundles and never
+ * alters or invalidates locked/encrypted macros.
+ */
+@Serializable
+data class DeviceScreenCalibration(
+    /** Master switch for this device's local calibration (preserves saved values when toggled off). */
+    val enabled: Boolean = false,
+    /** Horizontal shift on this device in physical pixels (-400..+400). Positive = right. */
+    val offsetX: Int = 0,
+    /** Vertical shift on this device in physical pixels (-400..+400). Positive = down. */
+    val offsetY: Int = 0,
+    /** Horizontal fine stretch/shrink factor around viewport center (0.75..1.30; 1.0 = neutral). */
+    val scaleX: Float = 1.0f,
+    /** Vertical fine stretch/shrink factor around viewport center (0.75..1.30; 1.0 = neutral). */
+    val scaleY: Float = 1.0f,
+    /**
+     * Optional local override for [Macro.scaleMode] on this device (especially useful when running
+     * read-only `.wjm` macros in Wjust Player on devices with a different aspect ratio).
+     * Null = follow the macro's own [Macro.scaleMode].
+     */
+    val scaleModeOverride: ResolutionScaleMode? = null,
+    /**
+     * Optional playable game viewport margins on this device (left/top/right/bottom px) to exclude
+     * camera notch, navigation bar, or letterbox black bars (0..500 px each).
+     */
+    val insetLeft: Int = 0,
+    val insetTop: Int = 0,
+    val insetRight: Int = 0,
+    val insetBottom: Int = 0
+) {
+    val hasActiveAdjustment: Boolean
+        get() = enabled && (
+            offsetX != 0 ||
+                offsetY != 0 ||
+                abs(scaleX - 1.0f) >= 0.001f ||
+                abs(scaleY - 1.0f) >= 0.001f ||
+                scaleModeOverride != null ||
+                insetLeft > 0 ||
+                insetTop > 0 ||
+                insetRight > 0 ||
+                insetBottom > 0
+            )
+
+    fun sanitized(): DeviceScreenCalibration = copy(
+        offsetX = offsetX.coerceIn(-400, 400),
+        offsetY = offsetY.coerceIn(-400, 400),
+        scaleX = scaleX.coerceIn(0.75f, 1.30f),
+        scaleY = scaleY.coerceIn(0.75f, 1.30f),
+        insetLeft = insetLeft.coerceIn(0, 500),
+        insetTop = insetTop.coerceIn(0, 500),
+        insetRight = insetRight.coerceIn(0, 500),
+        insetBottom = insetBottom.coerceIn(0, 500)
+    )
+
+    /** Scales physical-screen pixel offsets/insets into capture-frame coordinates when frame != live screen. */
+    fun scaledToFrame(liveW: Int, liveH: Int, frameW: Int, frameH: Int): DeviceScreenCalibration {
+        if (!hasActiveAdjustment || liveW <= 0 || liveH <= 0 || frameW <= 0 || frameH <= 0) return this
+        if (liveW == frameW && liveH == frameH) return this
+        val rx = frameW.toDouble() / liveW.toDouble()
+        val ry = frameH.toDouble() / liveH.toDouble()
+        return copy(
+            offsetX = (offsetX * rx).roundToInt(),
+            offsetY = (offsetY * ry).roundToInt(),
+            insetLeft = (insetLeft * rx).roundToInt(),
+            insetTop = (insetTop * ry).roundToInt(),
+            insetRight = (insetRight * rx).roundToInt(),
+            insetBottom = (insetBottom * ry).roundToInt()
+        )
+    }
+
+    fun describe(): String {
+        if (!enabled) return "Kalibrasi OFF"
+        val parts = mutableListOf<String>()
+        scaleModeOverride?.let { parts += "Mode: ${it.label}" }
+        if (offsetX != 0 || offsetY != 0) {
+            val sx = if (offsetX >= 0) "+$offsetX" else "$offsetX"
+            val sy = if (offsetY >= 0) "+$offsetY" else "$offsetY"
+            parts += "Offset ($sx, $sy)px"
+        }
+        if (abs(scaleX - 1.0f) >= 0.001f || abs(scaleY - 1.0f) >= 0.001f) {
+            parts += "Skala (${(scaleX * 100f).roundToInt()}%, ${(scaleY * 100f).roundToInt()}%)"
+        }
+        if (insetLeft > 0 || insetTop > 0 || insetRight > 0 || insetBottom > 0) {
+            parts += "Margin ($insetLeft,$insetTop,$insetRight,$insetBottom)px"
+        }
+        return if (parts.isEmpty()) "Kalibrasi ON (Netral)" else parts.joinToString(" • ")
+    }
+}
+
+/**
+ * Pure-Kotlin resolution auto-scaling + per-device calibration engine so macros authored on ANY screen
  * (phones 16:9..21:9, tablets 16:10/4:3, foldables, emulators, or cloud phones like Redfinger)
  * map accurately onto ANY other device screen across clicks, swipes, long-presses, pinch zooms,
  * recorded gestures, color points, regions, overlay markers, and image templates.
@@ -25,21 +119,47 @@ object ResolutionScaler {
         val dstW: Int,
         val dstH: Int,
         val mode: ResolutionScaleMode,
-        val enabled: Boolean
+        val enabled: Boolean,
+        val calibration: DeviceScreenCalibration = DeviceScreenCalibration()
     ) {
-        val isScaling: Boolean =
-            enabled && srcW > 0 && srcH > 0 && dstW > 0 && dstH > 0 && (srcW != dstW || srcH != dstH)
+        private val cleanCal: DeviceScreenCalibration = calibration.sanitized()
+        val hasCalibration: Boolean = cleanCal.hasActiveAdjustment
 
-        val scaleX: Double = if (isScaling) dstW.toDouble() / srcW.toDouble() else 1.0
-        val scaleY: Double = if (isScaling) dstH.toDouble() / srcH.toDouble() else 1.0
+        val vpLeft: Int = if (hasCalibration && dstW > 0) cleanCal.insetLeft.coerceIn(0, (dstW / 3).coerceAtLeast(0)) else 0
+        val vpTop: Int = if (hasCalibration && dstH > 0) cleanCal.insetTop.coerceIn(0, (dstH / 3).coerceAtLeast(0)) else 0
+        val vpRight: Int = if (hasCalibration && dstW > 0) {
+            (dstW - cleanCal.insetRight.coerceIn(0, (dstW / 3).coerceAtLeast(0))).coerceAtLeast(vpLeft + 16).coerceAtMost(dstW)
+        } else dstW
+        val vpBottom: Int = if (hasCalibration && dstH > 0) {
+            (dstH - cleanCal.insetBottom.coerceIn(0, (dstH / 3).coerceAtLeast(0))).coerceAtLeast(vpTop + 16).coerceAtMost(dstH)
+        } else dstH
+        val vpW: Int = (vpRight - vpLeft).coerceAtLeast(1)
+        val vpH: Int = (vpBottom - vpTop).coerceAtLeast(1)
+
+        val effectiveMode: ResolutionScaleMode =
+            if (cleanCal.enabled && cleanCal.scaleModeOverride != null) cleanCal.scaleModeOverride else mode
+
+        private val calOffsetX: Double = if (hasCalibration) cleanCal.offsetX.toDouble() else 0.0
+        private val calOffsetY: Double = if (hasCalibration) cleanCal.offsetY.toDouble() else 0.0
+        private val calScaleX: Double = if (hasCalibration) cleanCal.scaleX.toDouble() else 1.0
+        private val calScaleY: Double = if (hasCalibration) cleanCal.scaleY.toDouble() else 1.0
+
+        private val resolutionScaling: Boolean =
+            enabled && srcW > 0 && srcH > 0 && dstW > 0 && dstH > 0 && (srcW != vpW || srcH != vpH)
+
+        val isScaling: Boolean =
+            dstW > 0 && dstH > 0 && (resolutionScaling || hasCalibration)
+
+        val scaleX: Double = if (resolutionScaling) vpW.toDouble() / srcW.toDouble() else 1.0
+        val scaleY: Double = if (resolutionScaling) vpH.toDouble() / srcH.toDouble() else 1.0
 
         /** Uniform scale driven by the short side (matches Unity CanvasScaler & letterboxed games). */
         val uniformScale: Double =
-            if (isScaling) min(dstW, dstH).toDouble() / min(srcW, srcH).toDouble() else 1.0
+            if (resolutionScaling) min(vpW, vpH).toDouble() / min(srcW, srcH).toDouble() else 1.0
 
-        /** Strict fit-inside scale guaranteeing every source point fits inside target with zero clipping. */
+        /** Strict fit-inside scale guaranteeing every source point fits inside target viewport with zero clipping. */
         val fitInsideScale: Double =
-            if (isScaling) min(scaleX, scaleY) else 1.0
+            if (resolutionScaling) min(scaleX, scaleY) else 1.0
 
         /**
          * Piecewise-linear edge-anchored adaptive axis mapping:
@@ -67,155 +187,158 @@ object ResolutionScaler {
             }
         }
 
-        fun scalePoint(x: Int, y: Int): Pair<Int, Int> {
-            if (!isScaling) return x to y
-            val nx: Int
-            val ny: Int
-            when (mode) {
+        private val fallbackVpRatioX: Double =
+            if (!resolutionScaling && hasCalibration && dstW > 0 && !(enabled && srcW == vpW && srcH == vpH)) {
+                vpW.toDouble() / dstW.toDouble()
+            } else 1.0
+        private val fallbackVpRatioY: Double =
+            if (!resolutionScaling && hasCalibration && dstH > 0 && !(enabled && srcW == vpW && srcH == vpH)) {
+                vpH.toDouble() / dstH.toDouble()
+            } else 1.0
+
+        private fun forwardPointRaw(x: Double, y: Double): Pair<Double, Double> {
+            val baseX: Double
+            val baseY: Double
+            if (resolutionScaling) {
+                when (effectiveMode) {
+                    ResolutionScaleMode.ADAPTIVE -> {
+                        baseX = adaptiveForwardAxis(x, srcW.toDouble(), vpW.toDouble())
+                        baseY = adaptiveForwardAxis(y, srcH.toDouble(), vpH.toDouble())
+                    }
+                    ResolutionScaleMode.PROPORTIONAL -> {
+                        baseX = x * scaleX
+                        baseY = y * scaleY
+                    }
+                    ResolutionScaleMode.FIT_INSIDE -> {
+                        baseX = vpW / 2.0 + (x - srcW / 2.0) * fitInsideScale
+                        baseY = vpH / 2.0 + (y - srcH / 2.0) * fitInsideScale
+                    }
+                    ResolutionScaleMode.CENTER_FIT -> {
+                        baseX = vpW / 2.0 + (x - srcW / 2.0) * uniformScale
+                        baseY = vpH / 2.0 + (y - srcH / 2.0) * uniformScale
+                    }
+                }
+            } else {
+                baseX = x * fallbackVpRatioX
+                baseY = y * fallbackVpRatioY
+            }
+            if (!hasCalibration) return baseX to baseY
+            val cx = vpLeft + vpW / 2.0
+            val cy = vpTop + vpH / 2.0
+            val fx = cx + (baseX - vpW / 2.0) * calScaleX + calOffsetX
+            val fy = cy + (baseY - vpH / 2.0) * calScaleY + calOffsetY
+            return fx to fy
+        }
+
+        private fun inversePointRaw(x: Double, y: Double): Pair<Double, Double> {
+            val baseX: Double
+            val baseY: Double
+            if (hasCalibration) {
+                val cx = vpLeft + vpW / 2.0
+                val cy = vpTop + vpH / 2.0
+                baseX = vpW / 2.0 + (x - calOffsetX - cx) / calScaleX.coerceAtLeast(1e-6)
+                baseY = vpH / 2.0 + (y - calOffsetY - cy) / calScaleY.coerceAtLeast(1e-6)
+            } else {
+                baseX = x
+                baseY = y
+            }
+            if (!resolutionScaling) {
+                return (baseX / fallbackVpRatioX.coerceAtLeast(1e-6)) to
+                    (baseY / fallbackVpRatioY.coerceAtLeast(1e-6))
+            }
+            val ox: Double
+            val oy: Double
+            when (effectiveMode) {
                 ResolutionScaleMode.ADAPTIVE -> {
-                    nx = adaptiveForwardAxis(x.toDouble(), srcW.toDouble(), dstW.toDouble()).roundToInt()
-                    ny = adaptiveForwardAxis(y.toDouble(), srcH.toDouble(), dstH.toDouble()).roundToInt()
+                    ox = adaptiveInverseAxis(baseX, srcW.toDouble(), vpW.toDouble())
+                    oy = adaptiveInverseAxis(baseY, srcH.toDouble(), vpH.toDouble())
                 }
                 ResolutionScaleMode.PROPORTIONAL -> {
-                    nx = (x * scaleX).roundToInt()
-                    ny = (y * scaleY).roundToInt()
+                    ox = baseX / scaleX
+                    oy = baseY / scaleY
                 }
                 ResolutionScaleMode.FIT_INSIDE -> {
-                    nx = (dstW / 2.0 + (x - srcW / 2.0) * fitInsideScale).roundToInt()
-                    ny = (dstH / 2.0 + (y - srcH / 2.0) * fitInsideScale).roundToInt()
+                    val s = fitInsideScale.coerceAtLeast(1e-6)
+                    ox = srcW / 2.0 + (baseX - vpW / 2.0) / s
+                    oy = srcH / 2.0 + (baseY - vpH / 2.0) / s
                 }
                 ResolutionScaleMode.CENTER_FIT -> {
-                    nx = (dstW / 2.0 + (x - srcW / 2.0) * uniformScale).roundToInt()
-                    ny = (dstH / 2.0 + (y - srcH / 2.0) * uniformScale).roundToInt()
+                    val s = uniformScale.coerceAtLeast(1e-6)
+                    ox = srcW / 2.0 + (baseX - vpW / 2.0) / s
+                    oy = srcH / 2.0 + (baseY - vpH / 2.0) / s
                 }
             }
-            return nx.coerceIn(0, dstW - 1) to ny.coerceIn(0, dstH - 1)
+            return ox to oy
+        }
+
+        fun scalePoint(x: Int, y: Int): Pair<Int, Int> {
+            if (!isScaling) return x to y
+            val (fx, fy) = forwardPointRaw(x.toDouble(), y.toDouble())
+            return fx.roundToInt().coerceIn(0, dstW - 1) to fy.roundToInt().coerceAtLeast(0).coerceAtMost(dstH - 1)
         }
 
         /** Maps a live screen coordinate back into the macro's authored [srcW]x[srcH] coordinate space. */
         fun unscalePoint(x: Int, y: Int): Pair<Int, Int> {
             if (!isScaling) return x to y
-            val ox: Int
-            val oy: Int
-            when (mode) {
-                ResolutionScaleMode.ADAPTIVE -> {
-                    ox = adaptiveInverseAxis(x.toDouble(), srcW.toDouble(), dstW.toDouble()).roundToInt()
-                    oy = adaptiveInverseAxis(y.toDouble(), srcH.toDouble(), dstH.toDouble()).roundToInt()
-                }
-                ResolutionScaleMode.PROPORTIONAL -> {
-                    ox = (x / scaleX).roundToInt()
-                    oy = (y / scaleY).roundToInt()
-                }
-                ResolutionScaleMode.FIT_INSIDE -> {
-                    val s = fitInsideScale.coerceAtLeast(1e-6)
-                    ox = (srcW / 2.0 + (x - dstW / 2.0) / s).roundToInt()
-                    oy = (srcH / 2.0 + (y - dstH / 2.0) / s).roundToInt()
-                }
-                ResolutionScaleMode.CENTER_FIT -> {
-                    val s = uniformScale.coerceAtLeast(1e-6)
-                    ox = (srcW / 2.0 + (x - dstW / 2.0) / s).roundToInt()
-                    oy = (srcH / 2.0 + (y - dstH / 2.0) / s).roundToInt()
-                }
-            }
-            return ox.coerceIn(0, srcW - 1) to oy.coerceIn(0, srcH - 1)
+            val (ox, oy) = inversePointRaw(x.toDouble(), y.toDouble())
+            val maxW = (if (srcW > 0) srcW else dstW) - 1
+            val maxH = (if (srcH > 0) srcH else dstH) - 1
+            return ox.roundToInt().coerceIn(0, maxW.coerceAtLeast(0)) to
+                oy.roundToInt().coerceIn(0, maxH.coerceAtLeast(0))
         }
 
         /** Scales relative pixel offsets (such as ImageAction.offsetX / offsetY). */
         fun scaleDelta(dx: Int, dy: Int): Pair<Int, Int> {
             if (!isScaling) return dx to dy
-            return when (mode) {
-                ResolutionScaleMode.ADAPTIVE ->
-                    (dx * uniformScale).roundToInt() to (dy * uniformScale).roundToInt()
-                ResolutionScaleMode.PROPORTIONAL ->
-                    (dx * scaleX).roundToInt() to (dy * scaleY).roundToInt()
-                ResolutionScaleMode.FIT_INSIDE ->
-                    (dx * fitInsideScale).roundToInt() to (dy * fitInsideScale).roundToInt()
-                ResolutionScaleMode.CENTER_FIT ->
-                    (dx * uniformScale).roundToInt() to (dy * uniformScale).roundToInt()
+            val (bx, by) = if (resolutionScaling) {
+                when (effectiveMode) {
+                    ResolutionScaleMode.ADAPTIVE -> (dx * uniformScale) to (dy * uniformScale)
+                    ResolutionScaleMode.PROPORTIONAL -> (dx * scaleX) to (dy * scaleY)
+                    ResolutionScaleMode.FIT_INSIDE -> (dx * fitInsideScale) to (dy * fitInsideScale)
+                    ResolutionScaleMode.CENTER_FIT -> (dx * uniformScale) to (dy * uniformScale)
+                }
+            } else {
+                (dx * fallbackVpRatioX) to (dy * fallbackVpRatioY)
             }
+            return (bx * calScaleX).roundToInt() to (by * calScaleY).roundToInt()
         }
 
         /** Scales radial/linear pixel distances (such as ZoomAction.distancePx or jitterPx). */
         fun scaleDistance(px: Int): Int {
             if (!isScaling || px <= 0) return px
-            val factor = when (mode) {
-                ResolutionScaleMode.ADAPTIVE -> fitInsideScale
-                ResolutionScaleMode.PROPORTIONAL -> min(scaleX, scaleY)
-                ResolutionScaleMode.FIT_INSIDE -> fitInsideScale
-                ResolutionScaleMode.CENTER_FIT -> uniformScale
-            }
-            return (px * factor).roundToInt().coerceAtLeast(1)
+            val baseFactor = if (resolutionScaling) {
+                when (effectiveMode) {
+                    ResolutionScaleMode.ADAPTIVE -> fitInsideScale
+                    ResolutionScaleMode.PROPORTIONAL -> min(scaleX, scaleY)
+                    ResolutionScaleMode.FIT_INSIDE -> fitInsideScale
+                    ResolutionScaleMode.CENTER_FIT -> uniformScale
+                }
+            } else min(fallbackVpRatioX, fallbackVpRatioY)
+            val calFactor = min(calScaleX, calScaleY)
+            return (px * baseFactor * calFactor).roundToInt().coerceAtLeast(1)
         }
 
         fun scaleRegion(region: Region): Region {
             if (!isScaling) return region
-            val l: Int
-            val t: Int
-            val r: Int
-            val b: Int
-            when (mode) {
-                ResolutionScaleMode.ADAPTIVE -> {
-                    l = adaptiveForwardAxis(region.left.toDouble(), srcW.toDouble(), dstW.toDouble()).roundToInt().coerceIn(0, dstW - 1)
-                    t = adaptiveForwardAxis(region.top.toDouble(), srcH.toDouble(), dstH.toDouble()).roundToInt().coerceIn(0, dstH - 1)
-                    r = adaptiveForwardAxis(region.right.toDouble(), srcW.toDouble(), dstW.toDouble()).roundToInt().coerceIn(l + 1, dstW)
-                    b = adaptiveForwardAxis(region.bottom.toDouble(), srcH.toDouble(), dstH.toDouble()).roundToInt().coerceIn(t + 1, dstH)
-                }
-                ResolutionScaleMode.PROPORTIONAL -> {
-                    l = (region.left * scaleX).roundToInt().coerceIn(0, dstW - 1)
-                    t = (region.top * scaleY).roundToInt().coerceIn(0, dstH - 1)
-                    r = (region.right * scaleX).roundToInt().coerceIn(l + 1, dstW)
-                    b = (region.bottom * scaleY).roundToInt().coerceIn(t + 1, dstH)
-                }
-                ResolutionScaleMode.FIT_INSIDE -> {
-                    l = (dstW / 2.0 + (region.left - srcW / 2.0) * fitInsideScale).roundToInt().coerceIn(0, dstW - 1)
-                    t = (dstH / 2.0 + (region.top - srcH / 2.0) * fitInsideScale).roundToInt().coerceIn(0, dstH - 1)
-                    r = (dstW / 2.0 + (region.right - srcW / 2.0) * fitInsideScale).roundToInt().coerceIn(l + 1, dstW)
-                    b = (dstH / 2.0 + (region.bottom - srcH / 2.0) * fitInsideScale).roundToInt().coerceIn(t + 1, dstH)
-                }
-                ResolutionScaleMode.CENTER_FIT -> {
-                    l = (dstW / 2.0 + (region.left - srcW / 2.0) * uniformScale).roundToInt().coerceIn(0, dstW - 1)
-                    t = (dstH / 2.0 + (region.top - srcH / 2.0) * uniformScale).roundToInt().coerceIn(0, dstH - 1)
-                    r = (dstW / 2.0 + (region.right - srcW / 2.0) * uniformScale).roundToInt().coerceIn(l + 1, dstW)
-                    b = (dstH / 2.0 + (region.bottom - srcH / 2.0) * uniformScale).roundToInt().coerceIn(t + 1, dstH)
-                }
-            }
+            val (fl, ft) = forwardPointRaw(region.left.toDouble(), region.top.toDouble())
+            val (fr, fb) = forwardPointRaw(region.right.toDouble(), region.bottom.toDouble())
+            val l = fl.roundToInt().coerceIn(0, (dstW - 1).coerceAtLeast(0))
+            val t = ft.roundToInt().coerceIn(0, (dstH - 1).coerceAtLeast(0))
+            val r = fr.roundToInt().coerceIn(l + 1, dstW.coerceAtLeast(l + 1))
+            val b = fb.roundToInt().coerceIn(t + 1, dstH.coerceAtLeast(t + 1))
             return Region(l, t, r, b)
         }
 
         fun unscaleRegion(region: Region): Region {
             if (!isScaling) return region
-            val l: Int
-            val t: Int
-            val r: Int
-            val b: Int
-            when (mode) {
-                ResolutionScaleMode.ADAPTIVE -> {
-                    l = adaptiveInverseAxis(region.left.toDouble(), srcW.toDouble(), dstW.toDouble()).roundToInt().coerceIn(0, srcW - 1)
-                    t = adaptiveInverseAxis(region.top.toDouble(), srcH.toDouble(), dstH.toDouble()).roundToInt().coerceIn(0, srcH - 1)
-                    r = adaptiveInverseAxis(region.right.toDouble(), srcW.toDouble(), dstW.toDouble()).roundToInt().coerceIn(l + 1, srcW)
-                    b = adaptiveInverseAxis(region.bottom.toDouble(), srcH.toDouble(), dstH.toDouble()).roundToInt().coerceIn(t + 1, srcH)
-                }
-                ResolutionScaleMode.PROPORTIONAL -> {
-                    l = (region.left / scaleX).roundToInt().coerceIn(0, srcW - 1)
-                    t = (region.top / scaleY).roundToInt().coerceIn(0, srcH - 1)
-                    r = (region.right / scaleX).roundToInt().coerceIn(l + 1, srcW)
-                    b = (region.bottom / scaleY).roundToInt().coerceIn(t + 1, srcH)
-                }
-                ResolutionScaleMode.FIT_INSIDE -> {
-                    val s = fitInsideScale.coerceAtLeast(1e-6)
-                    l = (srcW / 2.0 + (region.left - dstW / 2.0) / s).roundToInt().coerceIn(0, srcW - 1)
-                    t = (srcH / 2.0 + (region.top - dstH / 2.0) / s).roundToInt().coerceIn(0, srcH - 1)
-                    r = (srcW / 2.0 + (region.right - dstW / 2.0) / s).roundToInt().coerceIn(l + 1, srcW)
-                    b = (srcH / 2.0 + (region.bottom - dstH / 2.0) / s).roundToInt().coerceIn(t + 1, srcH)
-                }
-                ResolutionScaleMode.CENTER_FIT -> {
-                    val s = uniformScale.coerceAtLeast(1e-6)
-                    l = (srcW / 2.0 + (region.left - dstW / 2.0) / s).roundToInt().coerceIn(0, srcW - 1)
-                    t = (srcH / 2.0 + (region.top - dstH / 2.0) / s).roundToInt().coerceIn(0, srcH - 1)
-                    r = (srcW / 2.0 + (region.right - dstW / 2.0) / s).roundToInt().coerceIn(l + 1, srcW)
-                    b = (srcH / 2.0 + (region.bottom - dstH / 2.0) / s).roundToInt().coerceIn(t + 1, srcH)
-                }
-            }
+            val maxW = if (srcW > 0) srcW else dstW
+            val maxH = if (srcH > 0) srcH else dstH
+            val (ol, ot) = inversePointRaw(region.left.toDouble(), region.top.toDouble())
+            val (or, ob) = inversePointRaw(region.right.toDouble(), region.bottom.toDouble())
+            val l = ol.roundToInt().coerceIn(0, (maxW - 1).coerceAtLeast(0))
+            val t = ot.roundToInt().coerceIn(0, (maxH - 1).coerceAtLeast(0))
+            val r = or.roundToInt().coerceIn(l + 1, maxW.coerceAtLeast(l + 1))
+            val b = ob.roundToInt().coerceIn(t + 1, maxH.coerceAtLeast(t + 1))
             return Region(l, t, r, b)
         }
 
@@ -259,39 +382,63 @@ object ResolutionScaler {
          */
         fun templateScaleCandidates(): List<Pair<Double, Double>> {
             if (!isScaling) return listOf(1.0 to 1.0)
-            val result = ArrayList<Pair<Double, Double>>(5)
+            val result = ArrayList<Pair<Double, Double>>(6)
             fun addUnique(sx: Double, sy: Double) {
                 if (sx <= 0.1 || sy <= 0.1 || sx > 6.0 || sy > 6.0) return
                 if (result.none { abs(it.first - sx) < 0.025 && abs(it.second - sy) < 0.025 }) {
                     result += sx to sy
                 }
             }
-            addUnique(uniformScale, uniformScale)
-            addUnique(fitInsideScale, fitInsideScale)
-            addUnique(scaleX, scaleY)
-            val longScale = max(dstW, dstH).toDouble() / max(srcW, srcH).toDouble()
-            addUnique(longScale, longScale)
+            addUnique(uniformScale * calScaleX, uniformScale * calScaleY)
+            addUnique(fitInsideScale * calScaleX, fitInsideScale * calScaleY)
+            addUnique(scaleX * calScaleX, scaleY * calScaleY)
+            if (resolutionScaling) {
+                val longScale = max(vpW, vpH).toDouble() / max(srcW, srcH).toDouble()
+                addUnique(longScale, longScale)
+            }
             addUnique(1.0, 1.0)
             return result
         }
 
-        fun describe(): String = "${srcW}×${srcH} → ${dstW}×${dstH} (${mode.label})"
+        fun describe(): String {
+            val base = if (srcW > 0 && srcH > 0) "${srcW}×${srcH} → ${dstW}×${dstH} (${effectiveMode.label})" else "${dstW}×${dstH}"
+            return if (hasCalibration) "$base + ${cleanCal.describe()}" else base
+        }
     }
 
     /**
-     * Builds a [ScreenTransform] for [macro] on a screen of [dstW]x[dstH].
+     * Builds a [ScreenTransform] for [macro] on a screen of [dstW]x[dstH], optionally composed
+     * with per-device local [calibration].
      * Automatically aligns Portrait/Landscape orientation so macros authored for a landscape game
      * while saved from a portrait app UI never squash across swapped axes.
      */
-    fun forMacro(macro: Macro, dstW: Int, dstH: Int): ScreenTransform {
-        if (!macro.autoScaleResolution || macro.sourceWidth <= 0 || macro.sourceHeight <= 0 || dstW <= 0 || dstH <= 0) {
+    fun forMacro(
+        macro: Macro,
+        dstW: Int,
+        dstH: Int,
+        calibration: DeviceScreenCalibration = DeviceScreenCalibration()
+    ): ScreenTransform {
+        val cleanCal = calibration.sanitized()
+        if (dstW <= 0 || dstH <= 0) {
             return ScreenTransform(
                 srcW = macro.sourceWidth,
                 srcH = macro.sourceHeight,
                 dstW = dstW,
                 dstH = dstH,
                 mode = macro.scaleMode,
-                enabled = false
+                enabled = false,
+                calibration = cleanCal
+            )
+        }
+        if (!macro.autoScaleResolution || macro.sourceWidth <= 0 || macro.sourceHeight <= 0) {
+            return ScreenTransform(
+                srcW = if (cleanCal.hasActiveAdjustment) dstW else macro.sourceWidth,
+                srcH = if (cleanCal.hasActiveAdjustment) dstH else macro.sourceHeight,
+                dstW = dstW,
+                dstH = dstH,
+                mode = macro.scaleMode,
+                enabled = cleanCal.hasActiveAdjustment,
+                calibration = cleanCal
             )
         }
         var effSrcW = macro.sourceWidth
@@ -307,7 +454,8 @@ object ResolutionScaler {
             dstW = dstW,
             dstH = dstH,
             mode = macro.scaleMode,
-            enabled = true
+            enabled = true,
+            calibration = cleanCal
         )
     }
 

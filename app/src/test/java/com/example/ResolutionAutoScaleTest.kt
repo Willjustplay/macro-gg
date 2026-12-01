@@ -5,6 +5,7 @@ import com.example.automation.MacroRunner
 import com.example.automation.MacroRuntime
 import com.example.data.ClickAction
 import com.example.data.ColorAction
+import com.example.data.DeviceScreenCalibration
 import com.example.data.ImageAction
 import com.example.data.LongPressAction
 import com.example.data.Macro
@@ -552,5 +553,240 @@ class ResolutionAutoScaleTest {
         assertTrue(MacroSecurity.isTampered(tampered))
         val refused = MacroSecurity.updateAutoScale(tampered, false, 720, 1280, ResolutionScaleMode.FIT_INSIDE)
         assertEquals(tampered.sourceWidth, refused.sourceWidth)
+    }
+
+    @Test
+    fun deviceCalibration_appliesOffsetFineScaleInsetsAndInvertsCleanly() {
+        val macro = Macro(
+            sourceWidth = 1080,
+            sourceHeight = 2400,
+            autoScaleResolution = true,
+            scaleMode = ResolutionScaleMode.PROPORTIONAL
+        )
+        val cal = DeviceScreenCalibration(
+            enabled = true,
+            offsetX = 18,
+            offsetY = -24,
+            scaleX = 1.05f,
+            scaleY = 0.96f,
+            insetLeft = 60,
+            insetTop = 90,
+            insetRight = 40,
+            insetBottom = 80
+        )
+
+        // Test exact round-trip across ALL 4 scale modes
+        for (mode in ResolutionScaleMode.entries) {
+            val t = ResolutionScaler.forMacro(macro.copy(scaleMode = mode), 1200, 2600, cal)
+            assertTrue("$mode should be scaling with calibration", t.isScaling)
+            assertTrue("$mode should report hasCalibration", t.hasCalibration)
+            assertEquals(60, t.vpLeft)
+            assertEquals(90, t.vpTop)
+            assertEquals(1160, t.vpRight)
+            assertEquals(2520, t.vpBottom)
+
+            val samplePoints = listOf(220 to 500, 540 to 1200, 860 to 1900)
+            for ((sx, sy) in samplePoints) {
+                val (dx, dy) = t.scalePoint(sx, sy)
+                val (bx, by) = t.unscalePoint(dx, dy)
+                assertTrue("$mode point X round-trip ($sx -> $dx -> $bx)", abs(bx - sx) <= 2)
+                assertTrue("$mode point Y round-trip ($sy -> $dy -> $by)", abs(by - sy) <= 2)
+            }
+
+            val reg = Region(200, 400, 880, 1800)
+            val scaledReg = t.scaleRegion(reg)
+            val backReg = t.unscaleRegion(scaledReg)
+            assertTrue("$mode region left round-trip", abs(backReg.left - reg.left) <= 2)
+            assertTrue("$mode region top round-trip", abs(backReg.top - reg.top) <= 2)
+            assertTrue("$mode region right round-trip", abs(backReg.right - reg.right) <= 2)
+            assertTrue("$mode region bottom round-trip", abs(backReg.bottom - reg.bottom) <= 2)
+
+            val gesture = RecordedGesture(
+                delayBeforeMs = 0,
+                strokes = listOf(RecordedStroke(0, 150, listOf(300, 600, 700, 1600)))
+            )
+            val scaledG = t.scaleRecordedGesture(gesture)
+            val backG = t.unscaleRecordedGesture(scaledG)
+            val pts = backG.strokes.single().points
+            assertTrue("$mode gesture x1 round-trip", abs(pts[0] - 300) <= 2)
+            assertTrue("$mode gesture y1 round-trip", abs(pts[1] - 600) <= 2)
+            assertTrue("$mode gesture x2 round-trip", abs(pts[2] - 700) <= 2)
+            assertTrue("$mode gesture y2 round-trip", abs(pts[3] - 1600) <= 2)
+        }
+    }
+
+    @Test
+    fun deviceCalibration_appliesEvenWhenSourceMatchesDestinationOrAutoScaleOff() {
+        // Case 1: Same resolution with offset calibration
+        val sameResMacro = Macro(sourceWidth = 1080, sourceHeight = 2400, autoScaleResolution = true)
+        val offsetCal = DeviceScreenCalibration(enabled = true, offsetX = 15, offsetY = -20)
+        val tSame = ResolutionScaler.forMacro(sameResMacro, 1080, 2400, offsetCal)
+        assertTrue(tSame.isScaling)
+        assertEquals(555 to 1180, tSame.scalePoint(540, 1200))
+        assertEquals(540 to 1200, tSame.unscalePoint(555, 1180))
+
+        // Case 2: autoScaleResolution = false with symmetric black-bar insets preserves screen center cleanly
+        val disabledMacro = Macro(sourceWidth = 1080, sourceHeight = 2400, autoScaleResolution = false)
+        val barCal = DeviceScreenCalibration(
+            enabled = true,
+            insetLeft = 80,
+            insetRight = 80,
+            insetTop = 100,
+            insetBottom = 100
+        )
+        val tBars = ResolutionScaler.forMacro(disabledMacro, 1080, 2400, barCal)
+        assertTrue(tBars.isScaling)
+        // Center of 1080x2400 stays at exact center (540, 1200) under symmetric margins!
+        assertEquals(540 to 1200, tBars.scalePoint(540, 1200))
+        // Edges map cleanly to viewport bounds [80..1000] x [100..2300]
+        assertEquals(80 to 100, tBars.scalePoint(0, 0))
+        assertEquals(1000 to 2300, tBars.scalePoint(1080, 2400))
+        // Arbitrary interior point round-trips cleanly
+        val (px, py) = tBars.scalePoint(270, 600)
+        val (rx, ry) = tBars.unscalePoint(px, py)
+        assertTrue("Expected ~270, got $rx", abs(rx - 270) <= 2)
+        assertTrue("Expected ~600, got $ry", abs(ry - 600) <= 2)
+
+        // Case 3: calibration disabled -> completely neutral (1:1)
+        val offCal = barCal.copy(enabled = false)
+        val tOff = ResolutionScaler.forMacro(disabledMacro, 1080, 2400, offCal)
+        assertFalse(tOff.isScaling)
+        assertEquals(270 to 600, tOff.scalePoint(270, 600))
+    }
+
+    @Test
+    fun deviceCalibration_scaleModeOverrideOverridesMacroScaleMode() {
+        val macro = Macro(
+            sourceWidth = 2400,
+            sourceHeight = 1080,
+            autoScaleResolution = true,
+            scaleMode = ResolutionScaleMode.PROPORTIONAL
+        )
+        val cal = DeviceScreenCalibration(
+            enabled = true,
+            scaleModeOverride = ResolutionScaleMode.CENTER_FIT
+        )
+        val tOverride = ResolutionScaler.forMacro(macro, 1280, 720, cal)
+        val tDirectCenterFit = ResolutionScaler.forMacro(
+            macro.copy(scaleMode = ResolutionScaleMode.CENTER_FIT),
+            1280,
+            720
+        )
+        assertEquals(ResolutionScaleMode.CENTER_FIT, tOverride.effectiveMode)
+        // Left edge of 16:9 viewport in 2400x1080 is x=240 -> maps to x=0 in CENTER_FIT (whereas PROPORTIONAL gives 128)
+        assertEquals(tDirectCenterFit.scalePoint(240, 540), tOverride.scalePoint(240, 540))
+        assertEquals(0 to 360, tOverride.scalePoint(240, 540))
+    }
+
+    @Test
+    fun deviceCalibration_scaledToFrameMapsOffsetsAndInsetsProportionally() {
+        val raw = DeviceScreenCalibration(
+            enabled = true,
+            offsetX = 100,
+            offsetY = -50,
+            scaleX = 1.1f,
+            scaleY = 0.9f,
+            insetLeft = 80,
+            insetTop = 100,
+            insetRight = 40,
+            insetBottom = 60
+        )
+        // Downscaled capture frame (half resolution: 540x1200 vs live 1080x2400)
+        val scaled = raw.scaledToFrame(1080, 2400, 540, 1200)
+        assertEquals(50, scaled.offsetX)
+        assertEquals(-25, scaled.offsetY)
+        assertEquals(40, scaled.insetLeft)
+        assertEquals(50, scaled.insetTop)
+        assertEquals(20, scaled.insetRight)
+        assertEquals(30, scaled.insetBottom)
+        assertEquals(1.1f, scaled.scaleX, 0.0001f)
+        assertEquals(0.9f, scaled.scaleY, 0.0001f)
+
+        // Sanitized clamps out-of-range values
+        val clamped = DeviceScreenCalibration(
+            enabled = true,
+            offsetX = 999,
+            offsetY = -999,
+            scaleX = 2.5f,
+            scaleY = 0.1f,
+            insetLeft = 900,
+            insetTop = -20
+        ).sanitized()
+        assertEquals(400, clamped.offsetX)
+        assertEquals(-400, clamped.offsetY)
+        assertEquals(1.30f, clamped.scaleX, 0.0001f)
+        assertEquals(0.75f, clamped.scaleY, 0.0001f)
+        assertEquals(500, clamped.insetLeft)
+        assertEquals(0, clamped.insetTop)
+    }
+
+    @Test
+    fun macroRunner_appliesRuntimeScreenCalibrationToClicksSwipesColorsAndRegions() = runTest {
+        val clicks = mutableListOf<Pair<Int, Int>>()
+        val swipes = mutableListOf<List<Int>>()
+        val sampledColors = mutableListOf<Pair<Int, Int>>()
+        val ocrRegions = mutableListOf<Region?>()
+        val logs = mutableListOf<String>()
+
+        val macro = Macro(
+            id = "cal_test",
+            name = "Calibrated Run",
+            sourceWidth = 1080,
+            sourceHeight = 2400,
+            autoScaleResolution = true,
+            scaleMode = ResolutionScaleMode.PROPORTIONAL,
+            loopCount = 1,
+            loopDelayMs = 0,
+            actions = listOf(
+                ClickAction(x = 540, y = 1200, durationMs = 50, delayAfterMs = 0),
+                SwipeAction(x1 = 270, y1 = 1800, x2 = 810, y2 = 600, durationMs = 200, delayAfterMs = 0),
+                ColorAction(x = 540, y = 600, color = "#00FF00", timeoutMs = 0, clickOnFound = true, delayAfterMs = 0),
+                TextAction(query = "OK", region = Region(100, 200, 980, 1200), timeoutMs = 0, clickOnFound = false, delayAfterMs = 0)
+            )
+        )
+
+        val cal = DeviceScreenCalibration(
+            enabled = true,
+            offsetX = 20,
+            offsetY = -30
+        )
+
+        val runtime = object : MacroRuntime {
+            override val screenWidth: Int = 1080
+            override val screenHeight: Int = 2400
+            override fun screenCalibration(): DeviceScreenCalibration = cal
+            override fun isStopped() = false
+            override suspend fun waitIfPaused() {}
+            override suspend fun sleep(ms: Long) {}
+            override suspend fun click(x: Int, y: Int, durationMs: Long): Boolean {
+                clicks += x to y
+                return true
+            }
+            override suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): Boolean {
+                swipes += listOf(x1, y1, x2, y2)
+                return true
+            }
+            override suspend fun playRecordedGesture(gesture: RecordedGesture, speed: Float) = true
+            override fun captureFrame(): Frame? = null
+            override fun samplePixelArgb(x: Int, y: Int): Int {
+                sampledColors += x to y
+                return 0xFF00FF00.toInt()
+            }
+            override suspend fun recognizeText(region: Region?): List<OcrBlock> {
+                ocrRegions += region
+                return listOf(OcrBlock("OK", 200, 300, 300, 350))
+            }
+            override fun loadTemplate(name: String): PreparedTemplate? = null
+            override fun log(level: LogLevel, message: String) { logs += message }
+        }
+
+        MacroRunner(runtime).run(macro)
+
+        // Click (540, 1200) + (+20, -30) -> (560, 1170); Color click (540, 600) -> (560, 570)
+        assertEquals(listOf(560 to 1170, 560 to 570), clicks)
+        assertEquals(listOf(listOf(290, 1770, 830, 570)), swipes)
+        assertEquals(listOf(560 to 570), sampledColors)
+        assertEquals(Region(120, 170, 1000, 1170), ocrRegions.single())
+        assertTrue(logs.any { it.contains("Offset (+20, -30)px") })
     }
 }

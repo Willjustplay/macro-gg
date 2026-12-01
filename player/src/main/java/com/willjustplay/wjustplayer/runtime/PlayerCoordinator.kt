@@ -3,8 +3,10 @@ package com.willjustplay.wjustplayer.runtime
 import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.util.DisplayMetrics
+import android.view.Display
 import android.view.Surface
 import android.view.WindowManager
 import com.example.automation.LogLevel
@@ -22,6 +24,7 @@ import com.example.data.AccountProfile
 import com.example.data.AccountSwitchMethod
 import com.example.data.ActionRemoteControl
 import com.example.data.ColorAction
+import com.example.data.DeviceScreenCalibration
 import com.example.data.ExitAppMode
 import com.example.data.ImageAction
 import com.example.data.Macro
@@ -639,6 +642,7 @@ object PlayerCoordinator {
             val runtime = object : MacroRuntime {
                 override val screenWidth: Int get() = liveScreenSize(fallbackW, fallbackH).first
                 override val screenHeight: Int get() = liveScreenSize(fallbackW, fallbackH).second
+                override fun screenCalibration(): DeviceScreenCalibration = deviceCalibration()
                 override fun isStopped(): Boolean = stopRequested.get() || !isActive
                 override suspend fun waitIfPaused() = this@PlayerCoordinator.waitIfPaused()
                 override suspend fun sleep(ms: Long) = cooperativeDelay(ms)
@@ -1136,19 +1140,54 @@ object PlayerCoordinator {
         }
     }
 
+    fun deviceCalibration(): DeviceScreenCalibration =
+        store?.screenCalibration?.value ?: DeviceScreenCalibration()
+
+    fun updateDeviceCalibration(calibration: DeviceScreenCalibration): DeviceScreenCalibration {
+        val clean = calibration.sanitized()
+        return store?.saveScreenCalibration(clean) ?: clean
+    }
+
     private fun liveScreenSize(fallbackW: Int, fallbackH: Int): Pair<Int, Int> {
+        val ctx = appCtx
+        if (ctx != null) {
+            val dm = runCatching { ctx.getSystemService(DisplayManager::class.java) }.getOrNull()
+            val display = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+            if (display != null) {
+                val metrics = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                display.getRealMetrics(metrics)
+                if (metrics.widthPixels > 0 && metrics.heightPixels > 0) {
+                    return metrics.widthPixels to metrics.heightPixels
+                }
+            }
+        }
         val capW = PlayerScreenCaptureService.captureWidth
         val capH = PlayerScreenCaptureService.captureHeight
         if (PlayerScreenCaptureService.isCapturing.value && capW > 100 && capH > 100) {
             return capW to capH
         }
-        val (_, w, h) = readLiveDisplayState(fallbackW, fallbackH)
-        return w to h
+        return fallbackW.coerceAtLeast(1) to fallbackH.coerceAtLeast(1)
     }
 
+    /**
+     * Reads exact live display rotation (Surface.ROTATION_*) and real dimensions directly from DisplayManager
+     * so Portrait <-> Landscape transitions are always detected accurately on Android 11-16.
+     */
     private fun readLiveDisplayState(fallbackW: Int, fallbackH: Int): Triple<Int, Int, Int> {
         val ctx = appCtx
         if (ctx != null) {
+            val dm = runCatching { ctx.getSystemService(DisplayManager::class.java) }.getOrNull()
+            val display = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+            if (display != null) {
+                val rot = display.rotation
+                val metrics = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                display.getRealMetrics(metrics)
+                if (metrics.widthPixels > 0 && metrics.heightPixels > 0) {
+                    return Triple(rot, metrics.widthPixels, metrics.heightPixels)
+                }
+            }
             runCatching {
                 val wm = ctx.getSystemService(WindowManager::class.java)
                 val rotation = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -1168,6 +1207,8 @@ object PlayerCoordinator {
                 }
             }
         }
-        return Triple(Surface.ROTATION_0, fallbackW.coerceAtLeast(1), fallbackH.coerceAtLeast(1))
+        val (w, h) = liveScreenSize(fallbackW, fallbackH)
+        val rot = if (w > h) RecentsDismissGeometry.ROTATION_90 else RecentsDismissGeometry.ROTATION_0
+        return Triple(rot, w, h)
     }
 }

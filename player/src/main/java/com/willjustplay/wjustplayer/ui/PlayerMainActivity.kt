@@ -116,6 +116,7 @@ private fun WjustPlayerApp(
     val macros by viewModel.macros.collectAsStateWithLifecycle()
     val macroSets by viewModel.macroSets.collectAsStateWithLifecycle()
     val accountsByKey by viewModel.accountsByKey.collectAsStateWithLifecycle()
+    val screenCalibration by viewModel.screenCalibration.collectAsStateWithLifecycle()
     val permissions by viewModel.permissions.collectAsStateWithLifecycle()
     val incomingUri by incomingUriFlow.collectAsStateWithLifecycle()
 
@@ -133,6 +134,7 @@ private fun WjustPlayerApp(
     var showLocalImportDialog by remember { mutableStateOf(false) }
     var showStatsAndNotifySheet by remember { mutableStateOf(false) }
     var showAfkAndScheduleSheet by remember { mutableStateOf(false) }
+    var showCalibrationSheet by remember { mutableStateOf(false) }
     var managingAccountsMacro by remember { mutableStateOf<Macro?>(null) }
     var localWjmFiles by remember { mutableStateOf<List<PlayerStorageHelper.LocalWjmEntry>>(emptyList()) }
     var loadingLocalFiles by remember { mutableStateOf(false) }
@@ -249,6 +251,49 @@ private fun WjustPlayerApp(
         PlayerOverlayService.start(context)
     }
 
+    fun screenMetrics(): Pair<Int, Int> {
+        val dm = context.getSystemService(android.hardware.display.DisplayManager::class.java)
+        val display = dm?.getDisplay(android.view.Display.DEFAULT_DISPLAY)
+        if (display != null) {
+            val metrics = android.util.DisplayMetrics()
+            @Suppress("DEPRECATION")
+            display.getRealMetrics(metrics)
+            if (metrics.widthPixels > 0 && metrics.heightPixels > 0) {
+                return metrics.widthPixels to metrics.heightPixels
+            }
+        }
+        val metrics = android.util.DisplayMetrics()
+        @Suppress("DEPRECATION")
+        (context as? Activity)?.windowManager?.defaultDisplay?.getRealMetrics(metrics)
+        return (metrics.widthPixels.takeIf { it > 0 } ?: 1080) to (metrics.heightPixels.takeIf { it > 0 } ?: 2400)
+    }
+
+    fun readSystemBarInsets(): IntArray {
+        val activity = context as? Activity
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && activity != null) {
+            val ins = activity.windowManager.currentWindowMetrics.windowInsets.getInsetsIgnoringVisibility(
+                android.view.WindowInsets.Type.systemBars() or android.view.WindowInsets.Type.displayCutout()
+            )
+            return intArrayOf(ins.left, ins.top, ins.right, ins.bottom)
+        }
+        val statusResId = context.resources.getIdentifier("status_bar_height", "dimen", "android")
+        val statusH = if (statusResId > 0) context.resources.getDimensionPixelSize(statusResId) else 0
+        val navResId = context.resources.getIdentifier("navigation_bar_height", "dimen", "android")
+        val navH = if (navResId > 0) context.resources.getDimensionPixelSize(navResId) else 0
+        val (sw, sh) = screenMetrics()
+        return if (sw > sh) intArrayOf(0, statusH, navH, 0) else intArrayOf(0, statusH, 0, navH)
+    }
+
+    fun launchVisualCalibration() {
+        if (!Settings.canDrawOverlays(context)) {
+            scope.launch { snackbarHostState.showSnackbar("Aktifkan izin Overlay terlebih dahulu.") }
+            requestOverlayPermission()
+            return
+        }
+        (context as? Activity)?.moveTaskToBack(true)
+        PlayerOverlayService.openCalibration(context)
+    }
+
     fun launchMacro(m: Macro) {
         val parentSet = if (m.setId.isBlank()) null else macroSets.firstOrNull { it.id == m.setId }
         val denial = MacroSecurity.checkDirectRun(m, viewModel.effectiveNowMs(), parentSet)
@@ -341,6 +386,7 @@ private fun WjustPlayerApp(
                         isOverlayActive = isOverlayActive,
                         activeMacroId = activeMacro?.id.orEmpty(),
                         nowMs = viewModel.effectiveNowMs(),
+                        screenCalibration = screenCalibration,
                         resolveLogoPath = viewModel::macroIconPath,
                         accountKeyFor = viewModel::accountKeyFor,
                         onOpenAccessibility = {
@@ -377,7 +423,8 @@ private fun WjustPlayerApp(
                         onDeleteMacro = viewModel::deleteMacro,
                         onDeleteMacroSet = viewModel::deleteMacroSet,
                         onOpenStatsAndNotify = { showStatsAndNotifySheet = true },
-                        onOpenAfkAndSchedule = { showAfkAndScheduleSheet = true }
+                        onOpenAfkAndSchedule = { showAfkAndScheduleSheet = true },
+                        onOpenCalibration = { showCalibrationSheet = true }
                     )
                     PlayerTab.LOGS -> PlayerLogScreen(
                         logs = logs,
@@ -385,6 +432,26 @@ private fun WjustPlayerApp(
                     )
                 }
             }
+        }
+
+        if (showCalibrationSheet) {
+            val (calSw, calSh) = screenMetrics()
+            PlayerCalibrationSheet(
+                calibration = screenCalibration,
+                activeMacro = activeMacro ?: macros.firstOrNull { !it.isPassive },
+                screenW = calSw,
+                screenH = calSh,
+                onSave = { cal ->
+                    viewModel.saveScreenCalibration(cal)
+                    showCalibrationSheet = false
+                },
+                onLaunchVisualCalibration = {
+                    showCalibrationSheet = false
+                    launchVisualCalibration()
+                },
+                onDetectNotchInsets = ::readSystemBarInsets,
+                onDismiss = { showCalibrationSheet = false }
+            )
         }
 
         if (showStatsAndNotifySheet) {
