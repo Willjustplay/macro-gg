@@ -75,11 +75,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -91,6 +91,7 @@ import com.example.data.DeviceScreenCalibration
 import com.example.data.Macro
 import com.example.data.MacroSecurity
 import com.example.data.MacroSet
+import com.willjustplay.wjustplayer.R
 import com.willjustplay.wjustplayer.data.PlayerMacroAccounts
 import com.willjustplay.wjustplayer.data.PlayerStorageHelper
 import com.willjustplay.wjustplayer.runtime.PlayerEngineState
@@ -223,24 +224,14 @@ fun PlayerHomeScreen(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier.weight(1f)
                 ) {
-                    Box(
+                    Image(
+                        painter = painterResource(id = R.drawable.wjust_player_logo_badge),
+                        contentDescription = "Logo Wjust Player",
+                        contentScale = ContentScale.Crop,
                         modifier = Modifier
                             .size(44.dp)
                             .clip(RoundedCornerShape(12.dp))
-                            .background(
-                                Brush.linearGradient(
-                                    listOf(Color(0xFF0E2944), Color(0xFF0B3B31))
-                                )
-                            ),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.PlayArrow,
-                            contentDescription = "Wjust Player",
-                            tint = Color(0xFF10B981),
-                            modifier = Modifier.size(28.dp)
-                        )
-                    }
+                    )
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
                             text = "Wjust Player",
