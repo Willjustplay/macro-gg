@@ -47,6 +47,17 @@ object WjmCrypto {
         if (zipBytes.isEmpty()) {
             throw WjmFormatException("Data macro kosong dan tidak dapat dienkripsi.")
         }
+        if (com.example.nativecore.WjustNativeBridge.isAvailable) {
+            val nativeOut = com.example.nativecore.WjustNativeBridge.wjmEncrypt(zipBytes)
+            if (nativeOut != null) return nativeOut
+        }
+        return encryptZipBytesKotlin(zipBytes)
+    }
+
+    internal fun encryptZipBytesKotlin(zipBytes: ByteArray): ByteArray {
+        if (zipBytes.isEmpty()) {
+            throw WjmFormatException("Data macro kosong dan tidak dapat dienkripsi.")
+        }
         val salt = ByteArray(SALT_LEN).also { secureRandom.nextBytes(it) }
         val iv = ByteArray(IV_LEN).also { secureRandom.nextBytes(it) }
 
@@ -80,6 +91,21 @@ object WjmCrypto {
      * Throws [WjmFormatException] if header, version, length, or GCM authentication tag is invalid.
      */
     fun decryptZipBytes(wjmBytes: ByteArray): ByteArray {
+        if (wjmBytes.size < MIN_FILE_LEN || !isWjmHeader(wjmBytes)) {
+            throw WjmFormatException("File bukan format terenkripsi .wjm yang valid dari Wjust macro.")
+        }
+        val version = wjmBytes[4]
+        if (version != VERSION_BYTE) {
+            throw WjmFormatException("Versi format .wjm (v$version) tidak didukung. Perbarui Wjust Player.")
+        }
+        if (com.example.nativecore.WjustNativeBridge.isAvailable) {
+            return com.example.nativecore.WjustNativeBridge.wjmDecrypt(wjmBytes)
+                ?: throw WjmFormatException("File .wjm rusak, tidak valid, atau telah dimodifikasi.")
+        }
+        return decryptZipBytesKotlin(wjmBytes)
+    }
+
+    internal fun decryptZipBytesKotlin(wjmBytes: ByteArray): ByteArray {
         if (wjmBytes.size < MIN_FILE_LEN || !isWjmHeader(wjmBytes)) {
             throw WjmFormatException("File bukan format terenkripsi .wjm yang valid dari Wjust macro.")
         }

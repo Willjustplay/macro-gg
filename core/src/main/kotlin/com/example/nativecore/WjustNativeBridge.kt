@@ -60,14 +60,132 @@ object WjustNativeBridge {
     /** Returns the Rust native core version string, or `null` when running in Kotlin fallback mode. */
     fun version(): String? = if (isAvailable) runCatching { nativeVersion() }.getOrNull() else null
 
-    /** Executes the deterministic Fase 0 JNI round-trip checksum, or `null` when native is unavailable. */
+    /** Executes the deterministic JNI round-trip checksum, or `null` when native is unavailable. */
     fun selfTest(a: Int, b: Int): Int? = if (isAvailable) runCatching { nativeSelfTest(a, b) }.getOrNull() else null
 
     internal fun expectedSelfTestChecksum(a: Int, b: Int): Int = a * 31 + b + 0x574A
+
+    // ---- Fase 1: WJM1 Crypto & MacroSecurity ----
+
+    fun wjmEncrypt(zipBytes: ByteArray): ByteArray? =
+        if (isAvailable) runCatching { nativeWjmEncrypt(zipBytes) }.getOrNull() else null
+
+    fun wjmDecrypt(wjmBytes: ByteArray): ByteArray? =
+        if (isAvailable) runCatching { nativeWjmDecrypt(wjmBytes) }.getOrNull() else null
+
+    fun hashPassword(password: String, salt: String): String? =
+        if (isAvailable) runCatching { nativeHashPassword(password, salt) }.getOrNull() else null
+
+    fun computeMacroSeal(
+        isLocked: Boolean,
+        isPassive: Boolean,
+        passiveEnabled: Boolean,
+        expiresAtEpochMs: Long,
+        lockPasswordHash: String,
+        lockSalt: String,
+        oneTimeImportToken: String
+    ): String? = if (isAvailable) {
+        runCatching {
+            nativeComputeMacroSeal(
+                isLocked,
+                isPassive,
+                passiveEnabled,
+                expiresAtEpochMs,
+                lockPasswordHash,
+                lockSalt,
+                oneTimeImportToken
+            )
+        }.getOrNull()
+    } else null
+
+    fun computeLegacySealV27(
+        isLocked: Boolean,
+        isPassive: Boolean,
+        expiresAtEpochMs: Long,
+        lockPasswordHash: String,
+        lockSalt: String
+    ): String? = if (isAvailable) {
+        runCatching {
+            nativeComputeLegacySealV27(isLocked, isPassive, expiresAtEpochMs, lockPasswordHash, lockSalt)
+        }.getOrNull()
+    } else null
+
+    fun computeSetSeal(
+        isLocked: Boolean,
+        expiresAtEpochMs: Long,
+        lockPasswordHash: String,
+        lockSalt: String,
+        oneTimeImportToken: String
+    ): String? = if (isAvailable) {
+        runCatching {
+            nativeComputeSetSeal(isLocked, expiresAtEpochMs, lockPasswordHash, lockSalt, oneTimeImportToken)
+        }.getOrNull()
+    } else null
+
+    fun computeOneTimeSeal(
+        kind: Int,
+        token: String,
+        originId: String,
+        exportedAtEpochMs: Long = 0L
+    ): String? = if (isAvailable) {
+        runCatching { nativeComputeOneTimeSeal(kind, token, originId, exportedAtEpochMs) }.getOrNull()
+    } else null
+
+    fun constantTimeEquals(a: String, b: String): Boolean? =
+        if (isAvailable) runCatching { nativeConstantTimeEquals(a, b) }.getOrNull() else null
 
     @JvmStatic
     private external fun nativeVersion(): String?
 
     @JvmStatic
     private external fun nativeSelfTest(a: Int, b: Int): Int
+
+    @JvmStatic
+    private external fun nativeWjmEncrypt(zipBytes: ByteArray): ByteArray?
+
+    @JvmStatic
+    private external fun nativeWjmDecrypt(wjmBytes: ByteArray): ByteArray?
+
+    @JvmStatic
+    private external fun nativeHashPassword(password: String, salt: String): String?
+
+    @JvmStatic
+    private external fun nativeComputeMacroSeal(
+        isLocked: Boolean,
+        isPassive: Boolean,
+        passiveEnabled: Boolean,
+        expiresAtEpochMs: Long,
+        lockPasswordHash: String,
+        lockSalt: String,
+        oneTimeImportToken: String
+    ): String?
+
+    @JvmStatic
+    private external fun nativeComputeLegacySealV27(
+        isLocked: Boolean,
+        isPassive: Boolean,
+        expiresAtEpochMs: Long,
+        lockPasswordHash: String,
+        lockSalt: String
+    ): String?
+
+    @JvmStatic
+    private external fun nativeComputeSetSeal(
+        isLocked: Boolean,
+        expiresAtEpochMs: Long,
+        lockPasswordHash: String,
+        lockSalt: String,
+        oneTimeImportToken: String
+    ): String?
+
+    @JvmStatic
+    private external fun nativeComputeOneTimeSeal(
+        kind: Int,
+        token: String,
+        originId: String,
+        exportedAtEpochMs: Long
+    ): String?
+
+    @JvmStatic
+    private external fun nativeConstantTimeEquals(a: String, b: String): Boolean
 }
