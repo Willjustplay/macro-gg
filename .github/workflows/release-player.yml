@@ -30,6 +30,29 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Setup Rust Android targets
+        run: |
+          rustup target add aarch64-linux-android armv7-linux-androideabi
+          rustc --version
+          cargo --version
+
+      - name: Cache Rust dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/wjust-core/target
+          key: ${{ runner.os }}-rust-wjust-core-${{ hashFiles('rust/wjust-core/Cargo.toml', 'rust/wjust-core/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-rust-wjust-core-
+
+      - name: Test & build Rust native core (host + Android 16KB aligned)
+        run: |
+          cargo test --manifest-path rust/wjust-core/Cargo.toml
+          bash scripts/build-rust-host.sh
+          bash scripts/build-rust-android.sh
+
       - name: Restore or generate debug keystore
         env:
           KEYSTORE_B64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}

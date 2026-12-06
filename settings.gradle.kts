@@ -25,6 +25,7 @@ dependencyResolutionManagement {
 rootProject.name = "TapLua"
 
 include(":core")
+include(":native-core")
 include(":app")
 include(":player")
 include(":desktop")
