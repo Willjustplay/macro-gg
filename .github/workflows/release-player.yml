@@ -74,13 +74,22 @@ jobs:
           KEY_PASSWORD: ${{ secrets.PLAY_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
-          ./gradlew :app:testDebugUnitTest :player:testDebugUnitTest \
-            :player:assembleDebug :player:minifyReleaseWithR8 :app:assembleDebug \
+          ./gradlew :core:test :app:testDebugUnitTest :player:testDebugUnitTest \
+            :player:assembleDebug :app:assembleDebug \
             --no-configuration-cache
+          ./gradlew :player:minifyReleaseWithR8 --no-configuration-cache
 
           mkdir -p release-assets
           cp player/build/outputs/apk/debug/player-debug.apk "release-assets/Wjust-Player-${TAG_NAME}.apk"
           cp app/build/outputs/apk/debug/app-debug.apk "release-assets/Wjust-macro-Studio-WJM-${TAG_NAME}.apk"
+
+          for apk in \
+            "release-assets/Wjust-Player-${TAG_NAME}.apk" \
+            "release-assets/Wjust-macro-Studio-WJM-${TAG_NAME}.apk"; do
+            unzip -l "$apk" | grep -q "lib/arm64-v8a/libwjust_core.so"
+            unzip -l "$apk" | grep -q "lib/armeabi-v7a/libwjust_core.so"
+            echo "  OK: $apk bundles arm64-v8a + armeabi-v7a libwjust_core.so"
+          done
 
           if [ -n "$PLAY_KEYSTORE_B64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
             printf '%s' "$PLAY_KEYSTORE_B64" | base64 -d > my-upload-key.jks
