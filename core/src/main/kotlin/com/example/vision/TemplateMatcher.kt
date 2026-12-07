@@ -200,6 +200,32 @@ class GrayImage(val width: Int, val height: Int, val data: FloatArray) {
             h: Int = frame.height,
             channel: SearchChannel
         ): GrayImage {
+            if (w > 0 && h > 0) {
+                com.example.nativecore.WjustNativeBridge.frameChannelDownsampled(
+                    pixels = frame.pixels,
+                    fw = frame.width,
+                    fh = frame.height,
+                    left = left,
+                    top = top,
+                    w = w,
+                    h = h,
+                    factor = 1,
+                    channelOrdinal = channel.ordinal
+                )?.let { data ->
+                    if (data.size == w * h) return GrayImage(w, h, data)
+                }
+            }
+            return fromFrameChannelKotlin(frame, left, top, w, h, channel)
+        }
+
+        internal fun fromFrameChannelKotlin(
+            frame: Frame,
+            left: Int = 0,
+            top: Int = 0,
+            w: Int = frame.width,
+            h: Int = frame.height,
+            channel: SearchChannel
+        ): GrayImage {
             val out = FloatArray(w * h)
             val src = frame.pixels
             val fw = frame.width
@@ -266,6 +292,34 @@ class GrayImage(val width: Int, val height: Int, val data: FloatArray) {
             channel: SearchChannel
         ): GrayImage {
             if (factor <= 1) return fromFrameChannel(frame, left, top, w, h, channel)
+            val nw = max(1, w / factor)
+            val nh = max(1, h / factor)
+            com.example.nativecore.WjustNativeBridge.frameChannelDownsampled(
+                pixels = frame.pixels,
+                fw = frame.width,
+                fh = frame.height,
+                left = left,
+                top = top,
+                w = w,
+                h = h,
+                factor = factor,
+                channelOrdinal = channel.ordinal
+            )?.let { data ->
+                if (data.size == nw * nh) return GrayImage(nw, nh, data)
+            }
+            return fromFrameChannelDownsampledKotlin(frame, left, top, w, h, factor, channel)
+        }
+
+        internal fun fromFrameChannelDownsampledKotlin(
+            frame: Frame,
+            left: Int,
+            top: Int,
+            w: Int,
+            h: Int,
+            factor: Int,
+            channel: SearchChannel
+        ): GrayImage {
+            if (factor <= 1) return fromFrameChannelKotlin(frame, left, top, w, h, channel)
             val nw = max(1, w / factor)
             val nh = max(1, h / factor)
             val out = FloatArray(nw * nh)
@@ -1332,6 +1386,49 @@ object TemplateMatcher {
         if (rx < 0 || ry < 0 || rx + template.width > frame.width || ry + template.height > frame.height) {
             return ncc
         }
+        if (com.example.nativecore.WjustNativeBridge.isAvailable) {
+            val profile = template.shapeColorProfile()
+            com.example.nativecore.WjustNativeBridge.verifyShapeAndColor(
+                pixels = frame.pixels,
+                fw = frame.width,
+                fh = frame.height,
+                rx = rx,
+                ry = ry,
+                tplW = template.width,
+                tplH = template.height,
+                pw = profile.pw,
+                ph = profile.ph,
+                stride = profile.stride,
+                hasColor = profile.hasColor,
+                tLuma = profile.tLuma,
+                tRg = profile.tRg,
+                tYb = profile.tYb,
+                tChromaMag = profile.tChromaMag,
+                tGrayGx = profile.tGrayGx,
+                tGrayGy = profile.tGrayGy,
+                tGrayGradEnergy = profile.tGrayGradEnergy,
+                tRgbGrad = profile.tRgbGrad,
+                tRgbGradEnergy = profile.tRgbGradEnergy,
+                rawNccScore = ncc,
+                matchModeOrdinal = matchMode.ordinal
+            )?.let { return it }
+        }
+        return verifyShapeAndColorKotlin(frame, rx, ry, template, rawNccScore, matchMode)
+    }
+
+    internal fun verifyShapeAndColorKotlin(
+        frame: Frame,
+        rx: Int,
+        ry: Int,
+        template: PreparedTemplate,
+        rawNccScore: Double,
+        matchMode: TemplateMatchMode
+    ): Double {
+        val ncc = rawNccScore.coerceIn(0.0, 1.0)
+        if (ncc < 0.30) return ncc
+        if (rx < 0 || ry < 0 || rx + template.width > frame.width || ry + template.height > frame.height) {
+            return ncc
+        }
 
         val profile = template.shapeColorProfile()
         val pw = profile.pw
@@ -1739,6 +1836,33 @@ object TemplateMatcher {
      * to eliminate per-pixel subtraction inside the inner loop.
      */
     internal fun scoreMap(img: GrayImage, tpl: TemplateLevel, x0: Int, y0: Int, ow: Int, oh: Int): FloatArray {
+        if (com.example.nativecore.WjustNativeBridge.isAvailable) {
+            val workers = if (parallelMatchingEnabled) {
+                min(maxWorkerThreads, Runtime.getRuntime().availableProcessors()).coerceIn(1, 8)
+            } else 1
+            com.example.nativecore.WjustNativeBridge.scoreMap(
+                imgData = img.data,
+                iw = img.width,
+                ih = img.height,
+                zmData = tpl.zeroMean,
+                tw = tpl.img.width,
+                th = tpl.img.height,
+                tMean = tpl.mean,
+                zmSum = tpl.zmSum,
+                tEnergy = tpl.energy,
+                x0 = x0,
+                y0 = y0,
+                ow = ow,
+                oh = oh,
+                maxWorkers = workers
+            )?.let { nativeOut ->
+                if (nativeOut.size == ow * oh) return nativeOut
+            }
+        }
+        return scoreMapKotlin(img, tpl, x0, y0, ow, oh)
+    }
+
+    internal fun scoreMapKotlin(img: GrayImage, tpl: TemplateLevel, x0: Int, y0: Int, ow: Int, oh: Int): FloatArray {
         val tw = tpl.img.width
         val th = tpl.img.height
         val iw = img.width

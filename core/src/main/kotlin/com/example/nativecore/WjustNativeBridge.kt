@@ -134,6 +134,84 @@ object WjustNativeBridge {
     fun constantTimeEquals(a: String, b: String): Boolean? =
         if (isAvailable) runCatching { nativeConstantTimeEquals(a, b) }.getOrNull() else null
 
+    // ---- Fase 2: Vision Hot Kernels ----
+
+    fun dHash64(pixels: IntArray, width: Int, height: Int): Long? =
+        if (isAvailable) runCatching { nativeDHash64(pixels, width, height) }.getOrNull() else null
+
+    fun isSolidFreezeScreen(pixels: IntArray, width: Int, height: Int, maxAvgDeviation: Double): Boolean? =
+        if (isAvailable) runCatching { nativeIsSolidFreezeScreen(pixels, width, height, maxAvgDeviation) }.getOrNull() else null
+
+    fun frameChannelDownsampled(
+        pixels: IntArray,
+        fw: Int,
+        fh: Int,
+        left: Int,
+        top: Int,
+        w: Int,
+        h: Int,
+        factor: Int,
+        channelOrdinal: Int
+    ): FloatArray? = if (isAvailable) {
+        runCatching {
+            nativeFrameChannelDownsampled(pixels, fw, fh, left, top, w, h, factor, channelOrdinal)
+        }.getOrNull()
+    } else null
+
+    fun scoreMap(
+        imgData: FloatArray,
+        iw: Int,
+        ih: Int,
+        zmData: FloatArray,
+        tw: Int,
+        th: Int,
+        tMean: Float,
+        zmSum: Double,
+        tEnergy: Double,
+        x0: Int,
+        y0: Int,
+        ow: Int,
+        oh: Int,
+        maxWorkers: Int
+    ): FloatArray? = if (isAvailable) {
+        runCatching {
+            nativeScoreMap(imgData, iw, ih, zmData, tw, th, tMean, zmSum, tEnergy, x0, y0, ow, oh, maxWorkers)
+        }.getOrNull()
+    } else null
+
+    fun verifyShapeAndColor(
+        pixels: IntArray,
+        fw: Int,
+        fh: Int,
+        rx: Int,
+        ry: Int,
+        tplW: Int,
+        tplH: Int,
+        pw: Int,
+        ph: Int,
+        stride: Int,
+        hasColor: Boolean,
+        tLuma: FloatArray,
+        tRg: FloatArray?,
+        tYb: FloatArray?,
+        tChromaMag: FloatArray?,
+        tGrayGx: FloatArray,
+        tGrayGy: FloatArray,
+        tGrayGradEnergy: Double,
+        tRgbGrad: FloatArray?,
+        tRgbGradEnergy: Double,
+        rawNccScore: Double,
+        matchModeOrdinal: Int
+    ): Double? = if (isAvailable) {
+        runCatching {
+            nativeVerifyShapeAndColor(
+                pixels, fw, fh, rx, ry, tplW, tplH, pw, ph, stride, hasColor,
+                tLuma, tRg, tYb, tChromaMag, tGrayGx, tGrayGy, tGrayGradEnergy,
+                tRgbGrad, tRgbGradEnergy, rawNccScore, matchModeOrdinal
+            )
+        }.getOrNull()
+    } else null
+
     @JvmStatic
     private external fun nativeVersion(): String?
 
@@ -188,4 +266,72 @@ object WjustNativeBridge {
 
     @JvmStatic
     private external fun nativeConstantTimeEquals(a: String, b: String): Boolean
+
+    @JvmStatic
+    private external fun nativeDHash64(pixels: IntArray, width: Int, height: Int): Long
+
+    @JvmStatic
+    private external fun nativeIsSolidFreezeScreen(
+        pixels: IntArray,
+        width: Int,
+        height: Int,
+        maxAvgDeviation: Double
+    ): Boolean
+
+    @JvmStatic
+    private external fun nativeFrameChannelDownsampled(
+        pixels: IntArray,
+        fw: Int,
+        fh: Int,
+        left: Int,
+        top: Int,
+        w: Int,
+        h: Int,
+        factor: Int,
+        channelOrdinal: Int
+    ): FloatArray?
+
+    @JvmStatic
+    private external fun nativeScoreMap(
+        imgData: FloatArray,
+        iw: Int,
+        ih: Int,
+        zmData: FloatArray,
+        tw: Int,
+        th: Int,
+        tMean: Float,
+        zmSum: Double,
+        tEnergy: Double,
+        x0: Int,
+        y0: Int,
+        ow: Int,
+        oh: Int,
+        maxWorkers: Int
+    ): FloatArray?
+
+    @JvmStatic
+    private external fun nativeVerifyShapeAndColor(
+        pixels: IntArray,
+        fw: Int,
+        fh: Int,
+        rx: Int,
+        ry: Int,
+        tplW: Int,
+        tplH: Int,
+        pw: Int,
+        ph: Int,
+        stride: Int,
+        hasColor: Boolean,
+        tLuma: FloatArray,
+        tRg: FloatArray?,
+        tYb: FloatArray?,
+        tChromaMag: FloatArray?,
+        tGrayGx: FloatArray,
+        tGrayGy: FloatArray,
+        tGrayGradEnergy: Double,
+        tRgbGrad: FloatArray?,
+        tRgbGradEnergy: Double,
+        rawNccScore: Double,
+        matchModeOrdinal: Int
+    ): Double
 }

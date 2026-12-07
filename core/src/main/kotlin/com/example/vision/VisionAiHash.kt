@@ -13,6 +13,11 @@ object VisionAiHash {
      * Robust to minor sub-pixel jitter, FPS counter flickers, and brightness shifts.
      */
     fun dHash64(frame: Frame): Long {
+        com.example.nativecore.WjustNativeBridge.dHash64(frame.pixels, frame.width, frame.height)?.let { return it }
+        return dHash64Kotlin(frame)
+    }
+
+    internal fun dHash64Kotlin(frame: Frame): Long {
         val w = frame.width
         val h = frame.height
         val pixels = frame.pixels
@@ -51,6 +56,13 @@ object VisionAiHash {
      * or white crash screen) based on a fast 16×16 interior grid sample.
      */
     fun isSolidFreezeScreen(frame: Frame, maxAvgDeviation: Double = 4.5): Boolean {
+        com.example.nativecore.WjustNativeBridge
+            .isSolidFreezeScreen(frame.pixels, frame.width, frame.height, maxAvgDeviation)
+            ?.let { return it }
+        return isSolidFreezeScreenKotlin(frame, maxAvgDeviation)
+    }
+
+    internal fun isSolidFreezeScreenKotlin(frame: Frame, maxAvgDeviation: Double = 4.5): Boolean {
         val w = frame.width
         val h = frame.height
         val pixels = frame.pixels
