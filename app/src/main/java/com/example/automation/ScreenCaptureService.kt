@@ -27,6 +27,7 @@ import android.view.Display
 import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import com.example.R
+import com.example.nativecore.WjustNativeBridge
 import com.example.vision.ColorUtil
 import com.example.vision.Frame
 import com.example.vision.toFrame
@@ -302,6 +303,9 @@ class ScreenCaptureService : Service() {
             synchronized(frameLock) {
                 latestBitmap?.recycle()
                 latestBitmap = null
+                latestFrame = null
+                latestFrameHandedOut = false
+                sparePixels = null
             }
             ExecutionLogBus.image("Orientasi layar diperbarui (${width}x${height}).")
         } catch (t: Throwable) {
@@ -321,7 +325,9 @@ class ScreenCaptureService : Service() {
             } ?: return@setOnImageAvailableListener
 
             val now = SystemClock.uptimeMillis()
-            val hasExisting = synchronized(frameLock) { latestBitmap != null && !latestBitmap!!.isRecycled }
+            val hasExisting = synchronized(frameLock) {
+                latestFrame != null || (latestBitmap != null && !latestBitmap!!.isRecycled)
+            }
             val intervalMs = when {
                 trackingCaptureMode -> TRACKING_FRAME_INTERVAL_MS
                 highFrequencyCapture -> ACTIVE_FRAME_INTERVAL_MS
@@ -360,10 +366,62 @@ class ScreenCaptureService : Service() {
             if (pixelStride <= 0) return
             val rowStride = plane.rowStride
             val rowBytes = imgW * pixelStride
+
+            // Fast Zero-Copy Rust path: reads ImageReader's DirectByteBuffer directly into a packed ARGB IntArray
+            // outside frameLock, eliminating intermediate packedBuffer + Bitmap + Bitmap.getPixels copies (~20 MB saved).
+            if (WjustNativeBridge.isAvailable && buffer.isDirect && pixelStride >= 4 && rowStride >= rowBytes) {
+                val expectedPixels = imgW * imgH
+                var dstPixels = synchronized(frameLock) {
+                    val sp = sparePixels
+                    if (sp != null && sp.size == expectedPixels) {
+                        sparePixels = null
+                        sp
+                    } else {
+                        null
+                    }
+                }
+                if (dstPixels == null) {
+                    dstPixels = IntArray(expectedPixels)
+                }
+                val converted = WjustNativeBridge.rgbaBufferToArgb(
+                    rgbaDirectBuffer = buffer,
+                    bufferLimit = buffer.limit(),
+                    width = imgW,
+                    height = imgH,
+                    pixelStride = pixelStride,
+                    rowStride = rowStride,
+                    forceOpaque = true,
+                    dstArgb = dstPixels
+                )
+                if (converted) {
+                    val newFrame = Frame(imgW, imgH, dstPixels)
+                    var oldBitmap: Bitmap? = null
+                    synchronized(frameLock) {
+                        val prevFrame = latestFrame
+                        val prevHandedOut = latestFrameHandedOut
+                        latestFrame = newFrame
+                        latestFrameHandedOut = false
+                        if (!prevHandedOut && prevFrame != null && prevFrame.pixels.size == expectedPixels) {
+                            sparePixels = prevFrame.pixels
+                        }
+                        if (latestBitmap != null) {
+                            oldBitmap = latestBitmap
+                            latestBitmap = null
+                        }
+                    }
+                    try { oldBitmap?.recycle() } catch (_: Throwable) {}
+                    packedBuffer = null
+                    return
+                }
+            }
+
             val rowPadding = rowStride - rowBytes
             val totalBytes = rowBytes * imgH
 
             synchronized(frameLock) {
+                latestFrame = null
+                latestFrameHandedOut = false
+                sparePixels = null
                 var dst = latestBitmap
                 if (dst == null || dst.isRecycled || dst.width != imgW || dst.height != imgH) {
                     dst?.recycle()
@@ -438,6 +496,9 @@ class ScreenCaptureService : Service() {
         synchronized(frameLock) {
             latestBitmap?.recycle()
             latestBitmap = null
+            latestFrame = null
+            latestFrameHandedOut = false
+            sparePixels = null
         }
     }
 
@@ -461,6 +522,12 @@ class ScreenCaptureService : Service() {
 
         private val frameLock = Any()
         private var latestBitmap: Bitmap? = null
+        /** Cached immutable [Frame] filled directly from ImageReader via Rust (zero-copy handoff on captureFrame). */
+        private var latestFrame: Frame? = null
+        /** True once [latestFrame] has been handed to an external caller so its IntArray stays strictly immutable. */
+        private var latestFrameHandedOut: Boolean = false
+        /** 1-slot spare IntArray reclaimed from unclaimed frames for zero-allocation idle ping-pong. */
+        private var sparePixels: IntArray? = null
         @Volatile private var activeInstance: ScreenCaptureService? = null
         @Volatile var captureWidth: Int = 1080
         @Volatile var captureHeight: Int = 2400
@@ -492,57 +559,121 @@ class ScreenCaptureService : Service() {
             }
         }
 
-        /** Returns an immutable snapshot [Frame] of the latest screen image for template matching. */
+        /** Returns an immutable snapshot [Frame] of the latest screen image (O(1) zero-copy handoff). */
         fun captureFrame(): Frame? {
             activeInstance?.checkAndHandleRotationThrottled()
             synchronized(frameLock) {
+                latestFrame?.let { cached ->
+                    latestFrameHandedOut = true
+                    return cached
+                }
                 val bmp = latestBitmap ?: return null
                 if (bmp.isRecycled) return null
                 return try {
-                    bmp.toFrame()
+                    bmp.toFrame().also {
+                        latestFrame = it
+                        latestFrameHandedOut = true
+                    }
                 } catch (_: Throwable) {
                     null
                 }
             }
         }
 
-        /** Returns a standalone Bitmap copy for the overlay cropper UI. */
+        /** Returns a standalone Bitmap copy for the overlay cropper UI and OCR. */
         fun captureBitmapCopy(): Bitmap? {
             activeInstance?.checkAndHandleRotationThrottled()
-            synchronized(frameLock) {
-                val bmp = latestBitmap ?: return null
-                if (bmp.isRecycled) return null
-                return try {
-                    bmp.copy(Bitmap.Config.ARGB_8888, false)
-                } catch (_: Throwable) {
+            val frameSnapshot: Frame? = synchronized(frameLock) {
+                val f = latestFrame
+                if (f != null) {
+                    latestFrameHandedOut = true
+                    f
+                } else {
+                    val bmp = latestBitmap
+                    if (bmp != null && !bmp.isRecycled) {
+                        return try {
+                            bmp.copy(Bitmap.Config.ARGB_8888, false)
+                        } catch (_: Throwable) {
+                            null
+                        }
+                    }
                     null
                 }
             }
+            val frame = frameSnapshot ?: return null
+            return try {
+                Bitmap.createBitmap(frame.pixels, frame.width, frame.height, Bitmap.Config.ARGB_8888)
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        private fun downsampleArgbFallback(
+            src: IntArray,
+            srcW: Int,
+            srcH: Int,
+            dstW: Int,
+            dstH: Int
+        ): IntArray {
+            val out = IntArray(dstW * dstH)
+            for (dy in 0 until dstH) {
+                val sy = ((dy.toLong() * srcH) / dstH).toInt().coerceIn(0, srcH - 1)
+                val srcRow = sy * srcW
+                val dstRow = dy * dstW
+                for (dx in 0 until dstW) {
+                    val sx = ((dx.toLong() * srcW) / dstW).toInt().coerceIn(0, srcW - 1)
+                    out[dstRow + dx] = src[srcRow + sx] or (0xFF shl 24)
+                }
+            }
+            return out
         }
 
         /**
          * Non-intrusive, ultra-low-RAM JPEG snapshot for Telegram / Discord `/ss` and notifications:
          * - NEVER triggers rotation checks, VirtualDisplay resizes, or ImageReader resets.
-         * - Avoids full-resolution ARGB_8888 Bitmap copies (~15 MB); draws directly into a small
-         *   RGB_565 canvas (~0.8 MB) while holding [frameLock] for only ~1-2 ms, then compresses
-         *   outside the lock so active MacroRunner frame capture never stalls or OOMs.
+         * - Avoids full-resolution ARGB_8888 Bitmap copies (~15 MB); downscales directly from the
+         *   latest [Frame] in native Rust outside [frameLock] into a compact RGB_565 Bitmap (~0.8 MB).
          */
         fun captureScaledJpeg(maxDimPx: Int = 960, quality: Int = 70): ByteArray? {
             if (!_isCapturing.value) return null
-            val scaled: Bitmap = synchronized(frameLock) {
-                val bmp = latestBitmap ?: return null
-                if (bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) return null
-                val srcW = bmp.width
-                val srcH = bmp.height
-                val longest = maxOf(srcW, srcH)
+            var frameSnapshot: Frame? = null
+            val scaledFromBitmap: Bitmap? = synchronized(frameLock) {
+                val f = latestFrame
+                if (f != null && f.width > 0 && f.height > 0) {
+                    latestFrameHandedOut = true
+                    frameSnapshot = f
+                    null
+                } else {
+                    val bmp = latestBitmap ?: return null
+                    if (bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) return null
+                    val srcW = bmp.width
+                    val srcH = bmp.height
+                    val longest = maxOf(srcW, srcH)
+                    val ratio = if (longest > maxDimPx) maxDimPx.toFloat() / longest.toFloat() else 1f
+                    val dstW = (srcW * ratio).toInt().coerceAtLeast(1)
+                    val dstH = (srcH * ratio).toInt().coerceAtLeast(1)
+                    try {
+                        val outBmp = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.RGB_565)
+                        val canvas = android.graphics.Canvas(outBmp)
+                        val paint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
+                        canvas.drawBitmap(bmp, null, android.graphics.Rect(0, 0, dstW, dstH), paint)
+                        outBmp
+                    } catch (_: Throwable) {
+                        return null
+                    }
+                }
+            }
+            val scaled: Bitmap = scaledFromBitmap ?: run {
+                val f = frameSnapshot ?: return null
+                val longest = maxOf(f.width, f.height)
                 val ratio = if (longest > maxDimPx) maxDimPx.toFloat() / longest.toFloat() else 1f
-                val dstW = (srcW * ratio).toInt().coerceAtLeast(1)
-                val dstH = (srcH * ratio).toInt().coerceAtLeast(1)
+                val dstW = (f.width * ratio).toInt().coerceAtLeast(1)
+                val dstH = (f.height * ratio).toInt().coerceAtLeast(1)
+                val scaledPixels = WjustNativeBridge.downsampleArgb(f.pixels, f.width, f.height, dstW, dstH)
+                    ?: downsampleArgbFallback(f.pixels, f.width, f.height, dstW, dstH)
                 try {
                     val outBmp = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.RGB_565)
-                    val canvas = android.graphics.Canvas(outBmp)
-                    val paint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
-                    canvas.drawBitmap(bmp, null, android.graphics.Rect(0, 0, dstW, dstH), paint)
+                    outBmp.setPixels(scaledPixels, 0, dstW, 0, 0, dstW, dstH)
                     outBmp
                 } catch (_: Throwable) {
                     return null
@@ -561,6 +692,13 @@ class ScreenCaptureService : Service() {
 
         fun samplePixelArgb(x: Int, y: Int): Int? {
             synchronized(frameLock) {
+                val f = latestFrame
+                if (f != null && f.width > 0 && f.height > 0) {
+                    val cx = x.coerceIn(0, f.width - 1)
+                    val cy = y.coerceIn(0, f.height - 1)
+                    val idx = cy * f.width + cx
+                    return if (idx in f.pixels.indices) f.pixels[idx] else null
+                }
                 val bmp = latestBitmap ?: return null
                 if (bmp.isRecycled) return null
                 return try {

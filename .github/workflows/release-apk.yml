@@ -30,6 +30,29 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Setup Rust Android targets
+        run: |
+          rustup target add aarch64-linux-android armv7-linux-androideabi
+          rustc --version
+          cargo --version
+
+      - name: Cache Rust dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/wjust-core/target
+          key: ${{ runner.os }}-rust-wjust-core-${{ hashFiles('rust/wjust-core/Cargo.toml', 'rust/wjust-core/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-rust-wjust-core-
+
+      - name: Test & build Rust native core (host + Android 16KB aligned)
+        run: |
+          cargo test --manifest-path rust/wjust-core/Cargo.toml
+          bash scripts/build-rust-host.sh
+          bash scripts/build-rust-android.sh
+
       - name: Restore or generate debug keystore
         env:
           KEYSTORE_B64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
@@ -52,10 +75,16 @@ jobs:
           KEY_PASSWORD: ${{ secrets.PLAY_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
-          ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:minifyReleaseWithR8 --no-configuration-cache
+          ./gradlew :core:test :app:testDebugUnitTest :app:assembleDebug --no-configuration-cache
+          ./gradlew :app:minifyReleaseWithR8 --no-configuration-cache
 
           mkdir -p release-assets
           cp app/build/outputs/apk/debug/app-debug.apk "release-assets/Wjust-macro-Android-${TAG_NAME}-debug.apk"
+
+          echo "Verifying Rust libwjust_core.so inside Play Store APK..."
+          unzip -l "release-assets/Wjust-macro-Android-${TAG_NAME}-debug.apk" | grep -q "lib/arm64-v8a/libwjust_core.so"
+          unzip -l "release-assets/Wjust-macro-Android-${TAG_NAME}-debug.apk" | grep -q "lib/armeabi-v7a/libwjust_core.so"
+          echo "  OK: arm64-v8a + armeabi-v7a libwjust_core.so verified"
 
           if [ -n "$PLAY_KEYSTORE_B64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
             printf '%s' "$PLAY_KEYSTORE_B64" | base64 -d > my-upload-key.jks

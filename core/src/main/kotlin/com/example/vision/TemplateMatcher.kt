@@ -1,5 +1,6 @@
 package com.example.vision
 
+import com.example.nativecore.WjustNativeBridge
 import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
@@ -91,19 +92,7 @@ class GrayImage(val width: Int, val height: Int, val data: FloatArray) {
 
     companion object {
         fun fromFrame(frame: Frame, left: Int = 0, top: Int = 0, w: Int = frame.width, h: Int = frame.height): GrayImage {
-            val out = FloatArray(w * h)
-            val src = frame.pixels
-            val fw = frame.width
-            for (y in 0 until h) {
-                var si = (top + y) * fw + left
-                var di = y * w
-                for (x in 0 until w) {
-                    val p = src[si++]
-                    // ITU-R BT.601 luma
-                    out[di++] = (((p shr 16) and 0xFF) * 299 + ((p shr 8) and 0xFF) * 587 + (p and 0xFF) * 114) / 1000f
-                }
-            }
-            return GrayImage(w, h, out)
+            return fromFrameDownsampled(frame, left, top, w, h, 1)
         }
 
         /**
@@ -118,7 +107,50 @@ class GrayImage(val width: Int, val height: Int, val data: FloatArray) {
             h: Int,
             factor: Int
         ): GrayImage {
-            if (factor <= 1) return fromFrame(frame, left, top, w, h)
+            val f = factor.coerceAtLeast(1)
+            val nw = if (f <= 1) w else max(1, w / f)
+            val nh = if (f <= 1) h else max(1, h / f)
+            WjustNativeBridge.frameChannelDownsampled(
+                pixels = frame.pixels,
+                fw = frame.width,
+                fh = frame.height,
+                left = left,
+                top = top,
+                w = w,
+                h = h,
+                factor = f,
+                channelOrdinal = 0 // LUMA
+            )?.let { nativeData ->
+                if (nativeData.size == nw * nh) {
+                    return GrayImage(nw, nh, nativeData)
+                }
+            }
+            return fromFrameDownsampledKotlin(frame, left, top, w, h, f)
+        }
+
+        internal fun fromFrameDownsampledKotlin(
+            frame: Frame,
+            left: Int,
+            top: Int,
+            w: Int,
+            h: Int,
+            factor: Int
+        ): GrayImage {
+            if (factor <= 1) {
+                val out = FloatArray(w * h)
+                val src = frame.pixels
+                val fw = frame.width
+                for (y in 0 until h) {
+                    var si = (top + y) * fw + left
+                    var di = y * w
+                    for (x in 0 until w) {
+                        val p = src[si++]
+                        // ITU-R BT.601 luma
+                        out[di++] = (((p shr 16) and 0xFF) * 299 + ((p shr 8) and 0xFF) * 587 + (p and 0xFF) * 114) / 1000f
+                    }
+                }
+                return GrayImage(w, h, out)
+            }
             val nw = max(1, w / factor)
             val nh = max(1, h / factor)
             val out = FloatArray(nw * nh)
@@ -870,6 +902,31 @@ object TemplateMatcher {
      * to eliminate per-pixel subtraction inside the inner loop.
      */
     internal fun scoreMap(img: GrayImage, tpl: TemplateLevel, x0: Int, y0: Int, ow: Int, oh: Int): FloatArray {
+        val workers = if (parallelMatchingEnabled) {
+            min(maxWorkerThreads, Runtime.getRuntime().availableProcessors()).coerceIn(1, 8)
+        } else 1
+        WjustNativeBridge.scoreMap(
+            imgData = img.data,
+            iw = img.width,
+            ih = img.height,
+            zmData = tpl.zeroMean,
+            tw = tpl.img.width,
+            th = tpl.img.height,
+            tMean = tpl.mean,
+            zmSum = tpl.zmSum,
+            tEnergy = tpl.energy,
+            x0 = x0,
+            y0 = y0,
+            ow = ow,
+            oh = oh,
+            maxWorkers = workers
+        )?.let { nativeScores ->
+            if (nativeScores.size == ow * oh) return nativeScores
+        }
+        return scoreMapKotlin(img, tpl, x0, y0, ow, oh)
+    }
+
+    internal fun scoreMapKotlin(img: GrayImage, tpl: TemplateLevel, x0: Int, y0: Int, ow: Int, oh: Int): FloatArray {
         val tw = tpl.img.width
         val th = tpl.img.height
         val iw = img.width

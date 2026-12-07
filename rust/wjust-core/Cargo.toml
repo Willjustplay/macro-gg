@@ -1,0 +1,24 @@
+[package]
+name = "wjust-core"
+version = "0.1.0"
+edition = "2021"
+description = "Native Rust vision, tracking, and cryptography core for Wjust macro & Wjust Player"
+
+[lib]
+name = "wjust_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jni = { version = "0.21", default-features = false }
+aes-gcm = "0.10"
+sha2 = "0.10"
+getrandom = "0.2"
+subtle = "2.6"
+zeroize = "1.8"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "unwind"
+strip = "symbols"

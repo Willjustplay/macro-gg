@@ -44,6 +44,11 @@ object MacroSecurity {
     }
 
     fun hashPassword(password: String, salt: String): String {
+        com.example.nativecore.WjustNativeBridge.hashPassword(password, salt)?.let { return it }
+        return hashPasswordKotlin(password, salt)
+    }
+
+    internal fun hashPasswordKotlin(password: String, salt: String): String {
         val md = MessageDigest.getInstance("SHA-256")
         var state = "$salt:$password:$SEAL_PEPPER".toByteArray(Charsets.UTF_8)
         repeat(HASH_ITERATIONS) {
@@ -60,7 +65,18 @@ object MacroSecurity {
         return constantTimeEquals(expected, actual)
     }
 
-    private fun computeLegacySealV27(macro: Macro): String {
+    internal fun computeLegacySealV27(macro: Macro): String {
+        com.example.nativecore.WjustNativeBridge.computeLegacySealV27(
+            isLocked = macro.isLocked,
+            isPassive = macro.isPassive,
+            expiresAtEpochMs = macro.expiresAtEpochMs,
+            lockPasswordHash = macro.lockPasswordHash,
+            lockSalt = macro.lockSalt
+        )?.let { return it }
+        return computeLegacySealV27Kotlin(macro)
+    }
+
+    internal fun computeLegacySealV27Kotlin(macro: Macro): String {
         val payload = buildString {
             append(SEAL_PEPPER)
             append("|locked=").append(macro.isLocked)
@@ -75,6 +91,20 @@ object MacroSecurity {
 
     /** Computes an integrity seal independent of [Macro.id] so ZIP import ID remapping keeps the seal intact. */
     fun computeSeal(macro: Macro): String {
+        if (!hasAnyProtection(macro) && !hasPassword(macro)) return ""
+        com.example.nativecore.WjustNativeBridge.computeMacroSeal(
+            isLocked = macro.isLocked,
+            isPassive = macro.isPassive,
+            passiveEnabled = macro.passiveEnabled,
+            expiresAtEpochMs = macro.expiresAtEpochMs,
+            lockPasswordHash = macro.lockPasswordHash,
+            lockSalt = macro.lockSalt,
+            oneTimeImportToken = macro.oneTimeImportToken
+        )?.let { return it }
+        return computeSealKotlin(macro)
+    }
+
+    internal fun computeSealKotlin(macro: Macro): String {
         if (!hasAnyProtection(macro) && !hasPassword(macro)) return ""
         val payload = buildString {
             append(SEAL_PEPPER)
@@ -95,12 +125,27 @@ object MacroSecurity {
     fun computeOneTimeTokenSeal(token: String, originId: String): String {
         val cleanToken = token.trim()
         if (cleanToken.isBlank()) return ""
+        com.example.nativecore.WjustNativeBridge.computeOneTimeSeal(0, cleanToken, originId)?.let { return it }
+        return computeOneTimeTokenSealKotlin(cleanToken, originId)
+    }
+
+    internal fun computeOneTimeTokenSealKotlin(token: String, originId: String): String {
+        val cleanToken = token.trim()
+        if (cleanToken.isBlank()) return ""
         val payload = "$SEAL_PEPPER|oneTimeMacro|$cleanToken|origin=${originId.trim()}"
         val md = MessageDigest.getInstance("SHA-256")
         return md.digest(payload.toByteArray(Charsets.UTF_8)).toHex()
     }
 
     fun computeOneTimeBundleSeal(token: String, exportedAtEpochMs: Long, originId: String): String {
+        val cleanToken = token.trim()
+        if (cleanToken.isBlank()) return ""
+        com.example.nativecore.WjustNativeBridge.computeOneTimeSeal(1, cleanToken, originId, exportedAtEpochMs)
+            ?.let { return it }
+        return computeOneTimeBundleSealKotlin(cleanToken, exportedAtEpochMs, originId)
+    }
+
+    internal fun computeOneTimeBundleSealKotlin(token: String, exportedAtEpochMs: Long, originId: String): String {
         val cleanToken = token.trim()
         if (cleanToken.isBlank()) return ""
         val payload = "$SEAL_PEPPER|oneTimeBundle|$cleanToken|at=$exportedAtEpochMs|origin=${originId.trim()}"
@@ -441,6 +486,18 @@ object MacroSecurity {
     /** Integrity seal for [MacroSet] independent of [MacroSet.id] so ZIP import ID remapping keeps the seal intact. */
     fun computeSetSeal(set: MacroSet): String {
         if (!hasAnySetProtection(set) && !hasSetPassword(set)) return ""
+        com.example.nativecore.WjustNativeBridge.computeSetSeal(
+            isLocked = set.isLocked,
+            expiresAtEpochMs = set.expiresAtEpochMs,
+            lockPasswordHash = set.lockPasswordHash,
+            lockSalt = set.lockSalt,
+            oneTimeImportToken = set.oneTimeImportToken
+        )?.let { return it }
+        return computeSetSealKotlin(set)
+    }
+
+    internal fun computeSetSealKotlin(set: MacroSet): String {
+        if (!hasAnySetProtection(set) && !hasSetPassword(set)) return ""
         val payload = buildString {
             append(SEAL_PEPPER)
             append("|set|locked=").append(set.isLocked)
@@ -456,6 +513,13 @@ object MacroSecurity {
     }
 
     fun computeSetOneTimeTokenSeal(token: String, originId: String): String {
+        val cleanToken = token.trim()
+        if (cleanToken.isBlank()) return ""
+        com.example.nativecore.WjustNativeBridge.computeOneTimeSeal(2, cleanToken, originId)?.let { return it }
+        return computeSetOneTimeTokenSealKotlin(cleanToken, originId)
+    }
+
+    internal fun computeSetOneTimeTokenSealKotlin(token: String, originId: String): String {
         val cleanToken = token.trim()
         if (cleanToken.isBlank()) return ""
         val payload = "$SEAL_PEPPER|oneTimeSet|$cleanToken|origin=${originId.trim()}"
@@ -644,6 +708,7 @@ object MacroSecurity {
     }
 
     private fun constantTimeEquals(a: String, b: String): Boolean {
+        com.example.nativecore.WjustNativeBridge.constantTimeEquals(a, b)?.let { return it }
         if (a.length != b.length) return false
         var diff = 0
         for (i in a.indices) {
