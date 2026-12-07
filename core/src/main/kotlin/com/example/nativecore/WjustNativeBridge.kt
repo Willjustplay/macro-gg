@@ -1,5 +1,6 @@
 package com.example.nativecore
 
+import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -212,6 +213,162 @@ object WjustNativeBridge {
         }.getOrNull()
     } else null
 
+    // ---- Fase 3: MovingObjectTracker & Zero-Copy Frame Capture ----
+
+    fun computeMotionField(
+        prevPixels: IntArray,
+        currPixels: IntArray,
+        fw: Int,
+        fh: Int,
+        regionLeft: Int,
+        regionTop: Int,
+        regionRight: Int,
+        regionBottom: Int
+    ): IntArray? = if (isAvailable) {
+        runCatching {
+            nativeComputeMotionField(
+                prevPixels, currPixels, fw, fh, regionLeft, regionTop, regionRight, regionBottom
+            )
+        }.getOrNull()
+    } else null
+
+    fun scoreCoreRgbNcc(
+        pixels: IntArray,
+        fw: Int,
+        fh: Int,
+        pw: Int,
+        ph: Int,
+        weights: FloatArray,
+        totalWeight: Float,
+        rZm: FloatArray,
+        gZm: FloatArray,
+        bZm: FloatArray,
+        energy: Double,
+        left: Int,
+        top: Int,
+        winW: Int,
+        winH: Int
+    ): Double? = if (isAvailable) {
+        runCatching {
+            nativeScoreCoreRgbNcc(
+                pixels, fw, fh, pw, ph, weights, totalWeight, rZm, gZm, bZm, energy, left, top, winW, winH
+            )
+        }.getOrNull()
+    } else null
+
+    fun scoreColorWindow(
+        pixels: IntArray,
+        fw: Int,
+        fh: Int,
+        fgWeight: FloatArray,
+        sqrtFgDistinct: FloatArray,
+        expectedFgDensity: Float,
+        left: Int,
+        top: Int,
+        winW: Int,
+        winH: Int
+    ): Double? = if (isAvailable) {
+        runCatching {
+            nativeScoreColorWindow(
+                pixels, fw, fh, fgWeight, sqrtFgDistinct, expectedFgDensity, left, top, winW, winH
+            )
+        }.getOrNull()
+    } else null
+
+    fun findHybridInBounds(
+        pixels: IntArray,
+        fw: Int,
+        fh: Int,
+        sigW: Int,
+        sigH: Int,
+        fgWeight: FloatArray,
+        sqrtFgDistinct: FloatArray,
+        expectedFgDensity: Float,
+        hasChromaticSignature: Boolean,
+        cpW: Int,
+        cpH: Int,
+        cpWeights: FloatArray,
+        cpTotalWeight: Float,
+        cpRZm: FloatArray,
+        cpGZm: FloatArray,
+        cpBZm: FloatArray,
+        cpEnergy: Double,
+        mpW: Int,
+        mpH: Int,
+        mpWeights: FloatArray,
+        mpTotalWeight: Float,
+        mpRZm: FloatArray,
+        mpGZm: FloatArray,
+        mpBZm: FloatArray,
+        mpEnergy: Double,
+        lpW: Int,
+        lpH: Int,
+        lpWeights: FloatArray?,
+        lpTotalWeight: Float,
+        lpRZm: FloatArray?,
+        lpGZm: FloatArray?,
+        lpBZm: FloatArray?,
+        lpEnergy: Double,
+        hasMotion: Boolean,
+        mRegionLeft: Int,
+        mRegionTop: Int,
+        mCellSize: Int,
+        mGridW: Int,
+        mGridH: Int,
+        mIsGlobalPan: Boolean,
+        mIntegral: IntArray?,
+        threshold: Double,
+        rLeft: Int,
+        rTop: Int,
+        rRight: Int,
+        rBottom: Int,
+        scales: DoubleArray,
+        matchMirrorX: Boolean,
+        prioritizeMotion: Boolean,
+        requireMovingBlob: Boolean
+    ): DoubleArray? = if (isAvailable) {
+        runCatching {
+            nativeFindHybridInBounds(
+                pixels, fw, fh, sigW, sigH, fgWeight, sqrtFgDistinct, expectedFgDensity, hasChromaticSignature,
+                cpW, cpH, cpWeights, cpTotalWeight, cpRZm, cpGZm, cpBZm, cpEnergy,
+                mpW, mpH, mpWeights, mpTotalWeight, mpRZm, mpGZm, mpBZm, mpEnergy,
+                lpW, lpH, lpWeights, lpTotalWeight, lpRZm, lpGZm, lpBZm, lpEnergy,
+                hasMotion, mRegionLeft, mRegionTop, mCellSize, mGridW, mGridH, mIsGlobalPan, mIntegral,
+                threshold, rLeft, rTop, rRight, rBottom, scales, matchMirrorX, prioritizeMotion, requireMovingBlob
+            )
+        }.getOrNull()
+    } else null
+
+    /** Zero-copy converts a direct RGBA_8888 [ByteBuffer] (e.g. ImageReader plane) into packed ARGB [dstArgb]. */
+    fun rgbaBufferToArgb(
+        rgbaDirectBuffer: ByteBuffer,
+        bufferLimit: Int,
+        width: Int,
+        height: Int,
+        pixelStride: Int,
+        rowStride: Int,
+        forceOpaque: Boolean,
+        dstArgb: IntArray
+    ): Boolean {
+        if (!isAvailable || !rgbaDirectBuffer.isDirect) return false
+        return runCatching {
+            nativeRgbaBufferToArgb(
+                rgbaDirectBuffer, bufferLimit, width, height, pixelStride, rowStride, forceOpaque, dstArgb
+            )
+        }.getOrDefault(false)
+    }
+
+    /** Bilinear downsampler for packed ARGB pixels (used by low-RAM `/ss` JPEG capture). */
+    fun downsampleArgb(
+        srcPixels: IntArray,
+        srcW: Int,
+        srcH: Int,
+        dstW: Int,
+        dstH: Int
+    ): IntArray? = if (isAvailable) {
+        runCatching { nativeDownsampleArgb(srcPixels, srcW, srcH, dstW, dstH) }.getOrNull()
+    } else null
+
     @JvmStatic
     private external fun nativeVersion(): String?
 
@@ -334,4 +491,124 @@ object WjustNativeBridge {
         rawNccScore: Double,
         matchModeOrdinal: Int
     ): Double
+
+    @JvmStatic
+    private external fun nativeComputeMotionField(
+        prevPixels: IntArray,
+        currPixels: IntArray,
+        fw: Int,
+        fh: Int,
+        regionLeft: Int,
+        regionTop: Int,
+        regionRight: Int,
+        regionBottom: Int
+    ): IntArray?
+
+    @JvmStatic
+    private external fun nativeScoreCoreRgbNcc(
+        pixels: IntArray,
+        fw: Int,
+        fh: Int,
+        pw: Int,
+        ph: Int,
+        weights: FloatArray,
+        totalWeight: Float,
+        rZm: FloatArray,
+        gZm: FloatArray,
+        bZm: FloatArray,
+        energy: Double,
+        left: Int,
+        top: Int,
+        winW: Int,
+        winH: Int
+    ): Double
+
+    @JvmStatic
+    private external fun nativeScoreColorWindow(
+        pixels: IntArray,
+        fw: Int,
+        fh: Int,
+        fgWeight: FloatArray,
+        sqrtFgDistinct: FloatArray,
+        expectedFgDensity: Float,
+        left: Int,
+        top: Int,
+        winW: Int,
+        winH: Int
+    ): Double
+
+    @JvmStatic
+    private external fun nativeFindHybridInBounds(
+        pixels: IntArray,
+        fw: Int,
+        fh: Int,
+        sigW: Int,
+        sigH: Int,
+        fgWeight: FloatArray,
+        sqrtFgDistinct: FloatArray,
+        expectedFgDensity: Float,
+        hasChromaticSignature: Boolean,
+        cpW: Int,
+        cpH: Int,
+        cpWeights: FloatArray,
+        cpTotalWeight: Float,
+        cpRZm: FloatArray,
+        cpGZm: FloatArray,
+        cpBZm: FloatArray,
+        cpEnergy: Double,
+        mpW: Int,
+        mpH: Int,
+        mpWeights: FloatArray,
+        mpTotalWeight: Float,
+        mpRZm: FloatArray,
+        mpGZm: FloatArray,
+        mpBZm: FloatArray,
+        mpEnergy: Double,
+        lpW: Int,
+        lpH: Int,
+        lpWeights: FloatArray?,
+        lpTotalWeight: Float,
+        lpRZm: FloatArray?,
+        lpGZm: FloatArray?,
+        lpBZm: FloatArray?,
+        lpEnergy: Double,
+        hasMotion: Boolean,
+        mRegionLeft: Int,
+        mRegionTop: Int,
+        mCellSize: Int,
+        mGridW: Int,
+        mGridH: Int,
+        mIsGlobalPan: Boolean,
+        mIntegral: IntArray?,
+        threshold: Double,
+        rLeft: Int,
+        rTop: Int,
+        rRight: Int,
+        rBottom: Int,
+        scales: DoubleArray,
+        matchMirrorX: Boolean,
+        prioritizeMotion: Boolean,
+        requireMovingBlob: Boolean
+    ): DoubleArray?
+
+    @JvmStatic
+    private external fun nativeRgbaBufferToArgb(
+        rgbaDirectBuffer: ByteBuffer,
+        bufferLimit: Int,
+        width: Int,
+        height: Int,
+        pixelStride: Int,
+        rowStride: Int,
+        forceOpaque: Boolean,
+        dstArgb: IntArray
+    ): Boolean
+
+    @JvmStatic
+    private external fun nativeDownsampleArgb(
+        srcPixels: IntArray,
+        srcW: Int,
+        srcH: Int,
+        dstW: Int,
+        dstH: Int
+    ): IntArray?
 }
