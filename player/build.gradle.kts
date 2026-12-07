@@ -12,8 +12,8 @@ android {
     applicationId = "com.willjustplay.wjustplayer"
     minSdk = 24
     targetSdk = 36
-    versionCode = 19
-    versionName = "1.10.3"
+    versionCode = 20
+    versionName = "1.11.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -55,6 +55,13 @@ android {
   buildFeatures {
     compose = true
     buildConfig = true
+  }
+
+  packaging {
+    jniLibs {
+      // Store native .so uncompressed and 16 KB page-aligned for Android 15+ Google Play compliance.
+      useLegacyPackaging = false
+    }
   }
 
   testOptions { unitTests { isIncludeAndroidResources = true } }

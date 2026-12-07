@@ -75,8 +75,9 @@ jobs:
           ./gradlew :core:test :app:testDebugUnitTest :player:testDebugUnitTest :ai-plugin:testDebugUnitTest :wjm-converter:testDebugUnitTest \
             :app:assembleDebug :player:assembleDebug :player:bundleDebug :export-bridge:assembleDebug :ai-plugin:assembleDebug :wjm-converter:assembleDebug \
             -PappVersion="${TAG_NAME}" --no-configuration-cache
+          ./gradlew :player:minifyReleaseWithR8 --no-configuration-cache
 
-      - name: Stage Android release artifacts
+      - name: Stage & verify Android release artifacts
         env:
           TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
@@ -87,6 +88,17 @@ jobs:
           cp export-bridge/build/outputs/apk/debug/export-bridge-debug.apk "release-assets/Wjust-Export-Bridge.apk"
           cp ai-plugin/build/outputs/apk/debug/ai-plugin-debug.apk "release-assets/Wjust-AI-Plugin-${TAG_NAME}.apk"
           cp wjm-converter/build/outputs/apk/debug/wjm-converter-debug.apk "release-assets/Wjust-WJM-Converter-${TAG_NAME}.apk"
+
+          echo "Verifying Rust libwjust_core.so inside built APKs..."
+          for apk in \
+            "release-assets/Wjust-macro-${TAG_NAME}.apk" \
+            "release-assets/Wjust-Player-Android-${TAG_NAME}.apk" \
+            "release-assets/Wjust-AI-Plugin-${TAG_NAME}.apk" \
+            "release-assets/Wjust-WJM-Converter-${TAG_NAME}.apk"; do
+            unzip -l "$apk" | grep -q "lib/arm64-v8a/libwjust_core.so"
+            unzip -l "$apk" | grep -q "lib/armeabi-v7a/libwjust_core.so"
+            echo "  OK: $apk bundles arm64-v8a + armeabi-v7a libwjust_core.so"
+          done
 
       - name: Upload Android release artifacts
         uses: actions/upload-artifact@v4

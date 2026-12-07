@@ -1,5 +1,5 @@
-# Preserve JNI entrypoint class and native method signatures from R8 shrinking/obfuscation.
--keep class com.example.nativecore.WjustNativeBridge {
+# Preserve JNI entrypoint class and exact native method signatures/descriptors from R8 shrinking/obfuscation.
+-keep,includedescriptorclasses class com.example.nativecore.WjustNativeBridge {
     native <methods>;
     public static <methods>;
 }

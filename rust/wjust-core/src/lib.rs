@@ -9,7 +9,7 @@ use jni::sys::{
 use jni::JNIEnv;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-pub const NATIVE_CORE_VERSION: &str = "wjust-core-rust/0.4.0";
+pub const NATIVE_CORE_VERSION: &str = "wjust-core-rust/1.0.0";
 
 /// Pure-Rust deterministic self-test checksum used to verify JNI call integrity.
 pub fn self_test_checksum(a: i32, b: i32) -> i32 {
