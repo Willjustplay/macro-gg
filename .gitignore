@@ -17,3 +17,5 @@ local.properties
 .env
 debug.keystore
 *-debug.log
+rust/wjust-core/target/
+native-core/src/main/jniLibs/

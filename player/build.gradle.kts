@@ -12,8 +12,8 @@ android {
     applicationId = "com.willjustplay.wjustplayer"
     minSdk = 24
     targetSdk = 36
-    versionCode = 18
-    versionName = "1.10.2"
+    versionCode = 20
+    versionName = "1.11.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -57,6 +57,13 @@ android {
     buildConfig = true
   }
 
+  packaging {
+    jniLibs {
+      // Store native .so uncompressed and 16 KB page-aligned for Android 15+ Google Play compliance.
+      useLegacyPackaging = false
+    }
+  }
+
   testOptions { unitTests { isIncludeAndroidResources = true } }
   dependenciesInfo {
     includeInApk = false
@@ -66,6 +73,7 @@ android {
 
 dependencies {
   implementation(project(":core"))
+  implementation(project(":native-core"))
   implementation(platform(libs.androidx.compose.bom))
   implementation(libs.androidx.activity.compose)
   implementation(libs.androidx.compose.material.icons.core)

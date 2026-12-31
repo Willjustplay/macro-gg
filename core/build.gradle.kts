@@ -23,3 +23,15 @@ dependencies {
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
 }
+
+tasks.withType<Test>().configureEach {
+    val hostRustDir = rootProject.file("rust/wjust-core/target/release")
+    if (hostRustDir.isDirectory && hostRustDir.listFiles()?.any { it.name.startsWith("libwjust_core.") || it.name == "wjust_core.dll" } == true) {
+        val existingPath = System.getProperty("java.library.path").orEmpty()
+        val sep = System.getProperty("path.separator") ?: ":"
+        val combinedPath = if (existingPath.isBlank()) hostRustDir.absolutePath
+        else "${hostRustDir.absolutePath}$sep$existingPath"
+        systemProperty("java.library.path", combinedPath)
+        systemProperty("wjust.requireNative", "true")
+    }
+}

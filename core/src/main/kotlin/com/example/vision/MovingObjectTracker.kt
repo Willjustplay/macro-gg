@@ -1,5 +1,6 @@
 package com.example.vision
 
+import com.example.nativecore.WjustNativeBridge
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -96,7 +97,7 @@ object MovingObjectTracker {
         val gridH: Int,
         val movingFraction: Float,
         val isGlobalCameraMotion: Boolean,
-        private val integral: IntArray,
+        internal val integral: IntArray,
         val blobs: List<MotionBlob>
     ) {
         /** Returns fraction [0..1] of cells inside the given screen rectangle that changed between frames. */
@@ -397,6 +398,28 @@ object MovingObjectTracker {
     /** Computes foreground-masked multi-channel RGB-NCC in [-1..1] at screen box ([left],[top],[winW],[winH]). */
     fun scoreCoreRgbNcc(frame: Frame, patch: CoreRgbPatch, left: Int, top: Int, winW: Int, winH: Int): Double {
         if (patch.energy <= 1e-2 || patch.totalWeight <= 1e-4f || winW < 4 || winH < 4) return 0.0
+        WjustNativeBridge.scoreCoreRgbNcc(
+            pixels = frame.pixels,
+            fw = frame.width,
+            fh = frame.height,
+            pw = patch.width,
+            ph = patch.height,
+            weights = patch.weights,
+            totalWeight = patch.totalWeight,
+            rZm = patch.rZm,
+            gZm = patch.gZm,
+            bZm = patch.bZm,
+            energy = patch.energy,
+            left = left,
+            top = top,
+            winW = winW,
+            winH = winH
+        )?.let { return it }
+        return scoreCoreRgbNccKotlin(frame, patch, left, top, winW, winH)
+    }
+
+    internal fun scoreCoreRgbNccKotlin(frame: Frame, patch: CoreRgbPatch, left: Int, top: Int, winW: Int, winH: Int): Double {
+        if (patch.energy <= 1e-2 || patch.totalWeight <= 1e-4f || winW < 4 || winH < 4) return 0.0
         val pw = patch.width
         val ph = patch.height
         val fw = frame.width
@@ -462,6 +485,68 @@ object MovingObjectTracker {
      * Automatically flags global camera pan/zoom when > 42% of the region changes simultaneously.
      */
     fun computeMotionField(
+        prev: Frame,
+        curr: Frame,
+        regionLeft: Int,
+        regionTop: Int,
+        regionRight: Int,
+        regionBottom: Int
+    ): MotionField? {
+        if (prev.width != curr.width || prev.height != curr.height) return null
+        if (curr.width < 16 || curr.height < 16) return null
+        WjustNativeBridge.computeMotionField(
+            prevPixels = prev.pixels,
+            currPixels = curr.pixels,
+            fw = curr.width,
+            fh = curr.height,
+            regionLeft = regionLeft,
+            regionTop = regionTop,
+            regionRight = regionRight,
+            regionBottom = regionBottom
+        )?.let { packed ->
+            if (packed.size >= 7) {
+                val rL = packed[0]
+                val rT = packed[1]
+                val cell = packed[2]
+                val gw = packed[3]
+                val gh = packed[4]
+                val movingCount = packed[5]
+                val blobCount = packed[6]
+                val integralOffset = 7 + blobCount * 7
+                val integralLen = (gw + 1) * (gh + 1)
+                if (gw > 0 && gh > 0 && blobCount >= 0 && packed.size == integralOffset + integralLen) {
+                    val fraction = movingCount.toFloat() / (gw * gh).coerceAtLeast(1).toFloat()
+                    val isGlobalPan = fraction > GLOBAL_CAMERA_MOTION_RATIO
+                    val blobs = if (blobCount == 0) {
+                        emptyList()
+                    } else {
+                        ArrayList<MotionBlob>(blobCount).apply {
+                            var off = 7
+                            for (i in 0 until blobCount) {
+                                add(
+                                    MotionBlob(
+                                        left = packed[off],
+                                        top = packed[off + 1],
+                                        right = packed[off + 2],
+                                        bottom = packed[off + 3],
+                                        cellCount = packed[off + 4],
+                                        centroidX = packed[off + 5],
+                                        centroidY = packed[off + 6]
+                                    )
+                                )
+                                off += 7
+                            }
+                        }
+                    }
+                    val integral = packed.copyOfRange(integralOffset, packed.size)
+                    return MotionField(rL, rT, cell, gw, gh, fraction, isGlobalPan, integral, blobs)
+                }
+            }
+        }
+        return computeMotionFieldKotlin(prev, curr, regionLeft, regionTop, regionRight, regionBottom)
+    }
+
+    internal fun computeMotionFieldKotlin(
         prev: Frame,
         curr: Frame,
         regionLeft: Int,
@@ -653,6 +738,23 @@ object MovingObjectTracker {
     /** Evaluates foreground color similarity + coverage of [frame] inside ([left],[top],[winW],[winH]). */
     fun scoreColorWindow(frame: Frame, sig: ColorSignature, left: Int, top: Int, winW: Int, winH: Int): Double {
         if (winW < 6 || winH < 6) return 0.0
+        WjustNativeBridge.scoreColorWindow(
+            pixels = frame.pixels,
+            fw = frame.width,
+            fh = frame.height,
+            fgWeight = sig.fgWeight,
+            sqrtFgDistinct = sig.sqrtFgDistinct,
+            expectedFgDensity = sig.expectedFgDensity,
+            left = left,
+            top = top,
+            winW = winW,
+            winH = winH
+        )?.let { return it }
+        return scoreColorWindowKotlin(frame, sig, left, top, winW, winH)
+    }
+
+    internal fun scoreColorWindowKotlin(frame: Frame, sig: ColorSignature, left: Int, top: Int, winW: Int, winH: Int): Double {
+        if (winW < 6 || winH < 6) return 0.0
         val fw = frame.width
         val fh = frame.height
         val l = left.coerceIn(0, fw - 1)
@@ -725,6 +827,109 @@ object MovingObjectTracker {
      * integral box filtering + Mean-Shift centroid refinement + multi-channel RGB-NCC + motion scoring.
      */
     fun findHybridInBounds(
+        frame: Frame,
+        sig: ColorSignature,
+        threshold: Double,
+        rLeft: Int,
+        rTop: Int,
+        rRight: Int,
+        rBottom: Int,
+        scales: DoubleArray,
+        motion: MotionField?,
+        livePatch: LiveTrackPatch?,
+        matchMirrorX: Boolean,
+        prioritizeMotion: Boolean,
+        requireMovingBlob: Boolean = false,
+        onBestScore: ((Double) -> Unit)? = null
+    ): HybridMatch? {
+        if (frame.width < 8 || frame.height < 8 || scales.isEmpty()) return null
+        val cp = sig.corePatch
+        val mp = sig.corePatchMirrored
+        val lp = livePatch?.patch
+        WjustNativeBridge.findHybridInBounds(
+            pixels = frame.pixels,
+            fw = frame.width,
+            fh = frame.height,
+            sigW = sig.width,
+            sigH = sig.height,
+            fgWeight = sig.fgWeight,
+            sqrtFgDistinct = sig.sqrtFgDistinct,
+            expectedFgDensity = sig.expectedFgDensity,
+            hasChromaticSignature = sig.hasChromaticSignature,
+            cpW = cp.width,
+            cpH = cp.height,
+            cpWeights = cp.weights,
+            cpTotalWeight = cp.totalWeight,
+            cpRZm = cp.rZm,
+            cpGZm = cp.gZm,
+            cpBZm = cp.bZm,
+            cpEnergy = cp.energy,
+            mpW = mp.width,
+            mpH = mp.height,
+            mpWeights = mp.weights,
+            mpTotalWeight = mp.totalWeight,
+            mpRZm = mp.rZm,
+            mpGZm = mp.gZm,
+            mpBZm = mp.bZm,
+            mpEnergy = mp.energy,
+            lpW = lp?.width ?: 0,
+            lpH = lp?.height ?: 0,
+            lpWeights = lp?.weights,
+            lpTotalWeight = lp?.totalWeight ?: 0f,
+            lpRZm = lp?.rZm,
+            lpGZm = lp?.gZm,
+            lpBZm = lp?.bZm,
+            lpEnergy = lp?.energy ?: 0.0,
+            hasMotion = motion != null,
+            mRegionLeft = motion?.regionLeft ?: 0,
+            mRegionTop = motion?.regionTop ?: 0,
+            mCellSize = motion?.cellSize ?: 0,
+            mGridW = motion?.gridW ?: 0,
+            mGridH = motion?.gridH ?: 0,
+            mIsGlobalPan = motion?.isGlobalCameraMotion ?: true,
+            mIntegral = motion?.integral,
+            threshold = threshold,
+            rLeft = rLeft,
+            rTop = rTop,
+            rRight = rRight,
+            rBottom = rBottom,
+            scales = scales,
+            matchMirrorX = matchMirrorX,
+            prioritizeMotion = prioritizeMotion,
+            requireMovingBlob = requireMovingBlob
+        )?.let { out ->
+            if (out.size >= 12) {
+                val evaluatedAny = out[10] >= 0.5
+                if (evaluatedAny) {
+                    onBestScore?.invoke(out[11])
+                }
+                val hasHit = out[0] >= 0.5
+                return if (hasHit) {
+                    HybridMatch(
+                        match = MatchResult(
+                            x = out[1].toInt(),
+                            y = out[2].toInt(),
+                            width = out[3].toInt(),
+                            height = out[4].toInt(),
+                            score = out[5]
+                        ),
+                        usedScale = out[6],
+                        colorScore = out[7],
+                        structScore = out[8],
+                        motionRatio = out[9]
+                    )
+                } else {
+                    null
+                }
+            }
+        }
+        return findHybridInBoundsKotlin(
+            frame, sig, threshold, rLeft, rTop, rRight, rBottom, scales,
+            motion, livePatch, matchMirrorX, prioritizeMotion, requireMovingBlob, onBestScore
+        )
+    }
+
+    internal fun findHybridInBoundsKotlin(
         frame: Frame,
         sig: ColorSignature,
         threshold: Double,
@@ -860,13 +1065,13 @@ object MovingObjectTracker {
             val boxW = pk.winW.coerceAtMost(frame.width - boxLeft)
             val boxH = pk.winH.coerceAtMost(frame.height - boxTop)
 
-            val colorScore = scoreColorWindow(frame, sig, boxLeft, boxTop, boxW, boxH)
-            val nccNormal = scoreCoreRgbNcc(frame, sig.corePatch, boxLeft, boxTop, boxW, boxH).coerceAtLeast(0.0)
+            val colorScore = scoreColorWindowKotlin(frame, sig, boxLeft, boxTop, boxW, boxH)
+            val nccNormal = scoreCoreRgbNccKotlin(frame, sig.corePatch, boxLeft, boxTop, boxW, boxH).coerceAtLeast(0.0)
             val nccMirror = if (matchMirrorX) {
-                scoreCoreRgbNcc(frame, sig.corePatchMirrored, boxLeft, boxTop, boxW, boxH).coerceAtLeast(0.0)
+                scoreCoreRgbNccKotlin(frame, sig.corePatchMirrored, boxLeft, boxTop, boxW, boxH).coerceAtLeast(0.0)
             } else 0.0
             val liveNcc = if (livePatch != null && colorScore >= 0.36) {
-                scoreCoreRgbNcc(frame, livePatch.patch, boxLeft, boxTop, boxW, boxH).coerceAtLeast(0.0)
+                scoreCoreRgbNccKotlin(frame, livePatch.patch, boxLeft, boxTop, boxW, boxH).coerceAtLeast(0.0)
             } else 0.0
             val structScore = max(max(nccNormal, nccMirror), liveNcc)
 
