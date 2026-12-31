@@ -142,6 +142,8 @@ interface MacroRuntime {
     fun samplePixelArgb(x: Int, y: Int): Int?
     suspend fun recognizeText(region: Region?): List<OcrBlock> = emptyList()
     suspend fun recognizeText(region: Region?, enhanced: Boolean): List<OcrBlock> = recognizeText(region)
+    suspend fun recognizeText(region: Region?, enhanced: Boolean, numericHint: Boolean): List<OcrBlock> =
+        recognizeText(region, enhanced)
     fun loadTemplate(name: String): PreparedTemplate?
     fun loadMacro(id: String): Macro? = null
     fun loadMacroSet(id: String): MacroSet? = null
@@ -3167,28 +3169,43 @@ class MacroRunner(
                         if (globalBlockAll && rule.clickOnFound) continue
                         val liveTransform = scaledTransform(macro, liveW, liveH)
                         val scaledRegion = rule.region?.let { liveTransform.scaleRegion(it) }
-                        val rawBlocks = runtime.recognizeText(scaledRegion, enhanced = rule.compareMode.isNumeric)
-                        val blocks = if (rule.clickOnFound && globalGuard != null && globalGuard.bannedMode == BannedImageMode.AVOID_MATCH_AREA && frame != null && rawBlocks.isNotEmpty()) {
-                            val fw = frame.width.coerceAtLeast(1)
-                            val fh = frame.height.coerceAtLeast(1)
-                            rawBlocks.filter { blk ->
-                                val bx = if (fw != liveW) ((blk.left.toLong() * fw) / liveW).toInt() else blk.left
-                                val by = if (fh != liveH) ((blk.top.toLong() * fh) / liveH).toInt() else blk.top
-                                val bw = if (fw != liveW) ((blk.width.toLong() * fw) / liveW).toInt().coerceAtLeast(1) else blk.width
-                                val bh = if (fh != liveH) ((blk.height.toLong() * fh) / liveH).toInt().coerceAtLeast(1) else blk.height
-                                detectGlobalBannedHitNearArea(globalGuard, frame, bx, by, bx + bw, by + bh) == null
-                            }
-                        } else rawBlocks
+                        val isNum = rule.compareMode.isNumeric
+                        fun filterRuleBlocks(rawBlocks: List<OcrBlock>): List<OcrBlock> =
+                            if (rule.clickOnFound && globalGuard != null && globalGuard.bannedMode == BannedImageMode.AVOID_MATCH_AREA && frame != null && rawBlocks.isNotEmpty()) {
+                                val fw = frame.width.coerceAtLeast(1)
+                                val fh = frame.height.coerceAtLeast(1)
+                                rawBlocks.filter { blk ->
+                                    val bx = if (fw != liveW) ((blk.left.toLong() * fw) / liveW).toInt() else blk.left
+                                    val by = if (fh != liveH) ((blk.top.toLong() * fh) / liveH).toInt() else blk.top
+                                    val bw = if (fw != liveW) ((blk.width.toLong() * fw) / liveW).toInt().coerceAtLeast(1) else blk.width
+                                    val bh = if (fh != liveH) ((blk.height.toLong() * fh) / liveH).toInt().coerceAtLeast(1) else blk.height
+                                    detectGlobalBannedHitNearArea(globalGuard, frame, bx, by, bx + bw, by + bh) == null
+                                }
+                            } else rawBlocks
+
                         val probeAction = TextAction(
                             query = rule.textQuery,
                             targetNumber = rule.targetNumber,
                             compareMode = rule.compareMode,
                             region = rule.region
                         )
-                        val eval = TextConditionEvaluator.evaluate(
-                            action = probeAction,
-                            blocks = blocks
+                        val fastBlocks = filterRuleBlocks(
+                            runtime.recognizeText(scaledRegion, enhanced = false, numericHint = isNum)
                         )
+                        var eval = TextConditionEvaluator.evaluate(action = probeAction, blocks = fastBlocks)
+                        val needsEnhanced = !eval.matched && (
+                            fastBlocks.isEmpty() ||
+                                (isNum && (eval.allNumbers.isEmpty() || eval.bestConfidence < 0.72f)) ||
+                                (!isNum && (eval.bestConfidence < 0.75f || eval.allText.length < rule.textQuery.trim().length))
+                            )
+                        if (needsEnhanced) {
+                            val enhBlocks = filterRuleBlocks(
+                                runtime.recognizeText(scaledRegion, enhanced = true, numericHint = isNum)
+                            )
+                            if (enhBlocks.isNotEmpty()) {
+                                eval = TextConditionEvaluator.evaluate(action = probeAction, blocks = enhBlocks)
+                            }
+                        }
                         if (eval.matched) {
                             matchedRule = rule
                             matchedPoint = eval.matchedBlock?.let { it.centerX to it.centerY }
@@ -4261,6 +4278,10 @@ class MacroRunner(
 
         var lastTextBannedFrame: Frame? = null
         var verifiedSafeTextBlock = false
+        val isNumericMode = action.compareMode.isNumeric
+        var lastStableMismatchNumbers: List<Double>? = null
+        var stableMismatchStreak = 0
+
         while (!runtime.isStopped()) {
             runtime.waitIfPaused()
             checkStuckRecovery(macro, startedAt, maxDurationMs, depth)?.let { return it }
@@ -4279,7 +4300,7 @@ class MacroRunner(
                 val bf = getBannedFrame()
                 if (bf != null && detectFirstGlobalBannedPresence(globalGuard, bf) != null) {
                     if (runtime.nowMs() >= deadline) break
-                    runtime.sleep(200L)
+                    runtime.sleep(150L)
                     continue
                 }
             }
@@ -4298,7 +4319,9 @@ class MacroRunner(
                 }
             }
 
-            val fastBlocks = filterSafeBlocks(runtime.recognizeText(scaledRegion, enhanced = false))
+            val fastBlocks = filterSafeBlocks(
+                runtime.recognizeText(scaledRegion, enhanced = false, numericHint = isNumericMode)
+            )
             if (fastBlocks.isNotEmpty()) {
                 sawBlocks = true
                 lastBlocks = fastBlocks
@@ -4311,23 +4334,60 @@ class MacroRunner(
                 break
             }
 
-            // If fast RGB pass missed (common on outlined/colored game HUD digits), run high-contrast HUD OCR pass
-            val enhancedBlocks = filterSafeBlocks(runtime.recognizeText(scaledRegion, enhanced = true))
-            if (enhancedBlocks.isNotEmpty()) {
-                sawBlocks = true
-                val combined = (fastBlocks + enhancedBlocks).distinctBy { "${it.text.lowercase()}|${it.left / 12}|${it.top / 12}" }
-                lastBlocks = combined
-                val enhOutcome = TextConditionEvaluator.evaluate(action, combined)
-                updateBestOutcome(enhOutcome)
-                if (enhOutcome.matched) {
-                    lastTextBannedFrame = lazyBannedFrame
-                    verifiedSafeTextBlock = globalGuard != null && lazyBannedFrame != null && enhOutcome.matchedBlock != null
-                    break
+            var iterOutcome = fastOutcome
+
+            // Only run enhanced contrast OCR if fast RGB pass produced no clear high-confidence read.
+            // When fast RGB already cleanly read a non-matching number (e.g. "120 000" for "> 500 000"),
+            // running binarized OCR wastes 200-400ms AND risks turning adjacent icons into fake numbers.
+            val shouldRunEnhanced = when {
+                fastBlocks.isEmpty() -> true
+                isNumericMode -> fastOutcome.allNumbers.isEmpty() || fastOutcome.bestConfidence < 0.72f
+                else -> fastOutcome.bestConfidence < 0.75f || fastOutcome.allText.length < action.query.trim().length
+            }
+            if (shouldRunEnhanced) {
+                val enhancedBlocks = filterSafeBlocks(
+                    runtime.recognizeText(scaledRegion, enhanced = true, numericHint = isNumericMode)
+                )
+                if (enhancedBlocks.isNotEmpty()) {
+                    sawBlocks = true
+                    // Evaluate enhanced blocks cleanly on their own so contrast noise cannot merge into fast reads
+                    val enhOutcome = TextConditionEvaluator.evaluate(action, enhancedBlocks)
+                    if (enhOutcome.matched || enhOutcome.allNumbers.isNotEmpty() || fastBlocks.isEmpty()) {
+                        lastBlocks = enhancedBlocks
+                        iterOutcome = enhOutcome
+                    }
+                    updateBestOutcome(enhOutcome)
+                    if (enhOutcome.matched) {
+                        lastTextBannedFrame = lazyBannedFrame
+                        verifiedSafeTextBlock = globalGuard != null && lazyBannedFrame != null && enhOutcome.matchedBlock != null
+                        break
+                    }
                 }
             }
 
             if (runtime.nowMs() >= deadline) break
-            runtime.sleep(200L)
+
+            // Fast-exit when a clear, stable non-matching number is already displayed on screen
+            // (avoids stalling for the entire 3000ms timeout on static non-target numbers).
+            if (isNumericMode && action.fastExitOnMismatch) {
+                val readNums = iterOutcome.allNumbers
+                if (readNums.isNotEmpty() && iterOutcome.bestConfidence >= 0.70f) {
+                    if (readNums == lastStableMismatchNumbers) {
+                        stableMismatchStreak++
+                    } else {
+                        lastStableMismatchNumbers = readNums
+                        stableMismatchStreak = 1
+                    }
+                    if (stableMismatchStreak >= 2) break
+                    runtime.sleep(85L)
+                    continue
+                } else {
+                    lastStableMismatchNumbers = null
+                    stableMismatchStreak = 0
+                }
+            }
+
+            runtime.sleep(100L)
         }
 
         if (runtime.isVisualDebugEnabled()) {
@@ -5627,7 +5687,8 @@ class MacroRunner(
                     runtime.waitIfPaused()
                     checkStuckRecovery(macro, startedAt, maxDurationMs, depth)?.let { return it }
 
-                    val fastBlocks = runtime.recognizeText(scaledRegion, enhanced = false)
+                    val fastBlocks = runtime.recognizeText(scaledRegion, enhanced = false, numericHint = true)
+                        .filter { TextConditionEvaluator.isReliableNumericBlock(it) }
                     if (fastBlocks.isNotEmpty()) lastBlocks = fastBlocks
                     val fastNums = TextConditionEvaluator.mergeSameLineBlocks(fastBlocks)
                         .flatMap { TextConditionEvaluator.extractNumbers(it.text) }
@@ -5637,13 +5698,13 @@ class MacroRunner(
                         break
                     }
 
-                    val enhancedBlocks = runtime.recognizeText(scaledRegion, enhanced = true)
+                    val enhancedBlocks = runtime.recognizeText(scaledRegion, enhanced = true, numericHint = true)
+                        .filter { TextConditionEvaluator.isReliableNumericBlock(it) }
                     if (enhancedBlocks.isNotEmpty()) {
-                        val combined = (fastBlocks + enhancedBlocks).distinctBy { "${it.text.lowercase()}|${it.left / 12}|${it.top / 12}" }
-                        lastBlocks = combined
-                        val enhNums = TextConditionEvaluator.mergeSameLineBlocks(combined)
+                        lastBlocks = enhancedBlocks
+                        val enhNums = TextConditionEvaluator.mergeSameLineBlocks(enhancedBlocks)
                             .flatMap { TextConditionEvaluator.extractNumbers(it.text) }
-                            .ifEmpty { combined.flatMap { TextConditionEvaluator.extractNumbers(it.text) } }
+                            .ifEmpty { enhancedBlocks.flatMap { TextConditionEvaluator.extractNumbers(it.text) } }
                         if (enhNums.isNotEmpty()) {
                             parsedNumber = enhNums.first()
                             break
@@ -5651,7 +5712,7 @@ class MacroRunner(
                     }
 
                     if (runtime.nowMs() >= deadline) break
-                    runtime.sleep(200L)
+                    runtime.sleep(100L)
                 }
 
                 if (runtime.isVisualDebugEnabled()) {

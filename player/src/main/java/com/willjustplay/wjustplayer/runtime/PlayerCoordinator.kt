@@ -832,41 +832,75 @@ object PlayerCoordinator {
                 override fun captureFrame(): Frame? = PlayerScreenCaptureService.captureFrame()
                 override fun samplePixelArgb(x: Int, y: Int): Int? =
                     PlayerScreenCaptureService.samplePixelArgb(x, y, screenWidth, screenHeight)
-                override suspend fun recognizeText(region: Region?): List<OcrBlock> =
-                    recognizeText(region, enhanced = false)
+                private val ocrCache = LinkedHashMap<String, Triple<Long, Long, List<OcrBlock>>>(8, 0.75f, true)
 
-                override suspend fun recognizeText(region: Region?, enhanced: Boolean): List<OcrBlock> {
-                    val bmp = PlayerScreenCaptureService.captureBitmapCopy() ?: return emptyList()
+                override suspend fun recognizeText(region: Region?): List<OcrBlock> =
+                    recognizeText(region, enhanced = false, numericHint = false)
+
+                override suspend fun recognizeText(region: Region?, enhanced: Boolean): List<OcrBlock> =
+                    recognizeText(region, enhanced = enhanced, numericHint = false)
+
+                override suspend fun recognizeText(
+                    region: Region?,
+                    enhanced: Boolean,
+                    numericHint: Boolean
+                ): List<OcrBlock> {
+                    val liveW = screenWidth.coerceAtLeast(1)
+                    val liveH = screenHeight.coerceAtLeast(1)
+                    val cacheKey = "${region?.left ?: -1},${region?.top ?: -1},${region?.right ?: -1},${region?.bottom ?: -1}|$enhanced|$numericHint"
+                    val nowMs = System.currentTimeMillis()
+                    val cached = synchronized(ocrCache) {
+                        ocrCache[cacheKey]?.takeIf { nowMs - it.second <= 2500L }
+                    }
+                    val cap = PlayerScreenCaptureService.captureOcrRegion(
+                        region = region,
+                        liveW = liveW,
+                        liveH = liveH,
+                        skipIfFingerprintEquals = cached?.first
+                    ) ?: return emptyList()
+
+                    if (cap.bitmap == null && cached != null && cap.fingerprint == cached.first) {
+                        return cached.third
+                    }
+                    val cropBmp = cap.bitmap ?: return emptyList()
                     return try {
-                        val liveW = screenWidth.coerceAtLeast(1)
-                        val liveH = screenHeight.coerceAtLeast(1)
-                        val sizeMismatch = bmp.width != liveW || bmp.height != liveH
-                        val bmpRegion = if (region != null && sizeMismatch) {
-                            val sx = bmp.width.toDouble() / liveW.toDouble()
-                            val sy = bmp.height.toDouble() / liveH.toDouble()
-                            Region(
-                                left = (region.left * sx).toInt().coerceIn(0, (bmp.width - 1).coerceAtLeast(0)),
-                                top = (region.top * sy).toInt().coerceIn(0, (bmp.height - 1).coerceAtLeast(0)),
-                                right = (region.right * sx).toInt().coerceIn(1, bmp.width),
-                                bottom = (region.bottom * sy).toInt().coerceIn(1, bmp.height)
-                            )
-                        } else region
-                        val rawBlocks = PlayerTextRecognizer.recognize(bmp, bmpRegion, enhanced = enhanced)
-                        if (sizeMismatch && rawBlocks.isNotEmpty()) {
-                            val invX = liveW.toDouble() / bmp.width.coerceAtLeast(1).toDouble()
-                            val invY = liveH.toDouble() / bmp.height.coerceAtLeast(1).toDouble()
+                        val rawBlocks = PlayerTextRecognizer.recognizeCrop(
+                            cropBitmap = cropBmp,
+                            cropX = cap.cropX,
+                            cropY = cap.cropY,
+                            cropW = cap.cropW,
+                            cropH = cap.cropH,
+                            isCropped = cap.isCropped,
+                            enhanced = enhanced,
+                            numericHint = numericHint
+                        )
+                        val sizeMismatch = cap.fullW != liveW || cap.fullH != liveH
+                        val mappedBlocks = if (sizeMismatch && rawBlocks.isNotEmpty()) {
+                            val invX = liveW.toDouble() / cap.fullW.coerceAtLeast(1).toDouble()
+                            val invY = liveH.toDouble() / cap.fullH.coerceAtLeast(1).toDouble()
                             rawBlocks.map { b ->
                                 OcrBlock(
                                     text = b.text,
                                     left = (b.left * invX).toInt(),
                                     top = (b.top * invY).toInt(),
                                     right = (b.right * invX).toInt(),
-                                    bottom = (b.bottom * invY).toInt()
+                                    bottom = (b.bottom * invY).toInt(),
+                                    confidence = b.confidence
                                 )
                             }
-                        } else rawBlocks
+                        } else {
+                            rawBlocks
+                        }
+                        synchronized(ocrCache) {
+                            ocrCache[cacheKey] = Triple(cap.fingerprint, System.currentTimeMillis(), mappedBlocks)
+                            if (ocrCache.size > 6) {
+                                val oldest = ocrCache.keys.firstOrNull()
+                                if (oldest != null) ocrCache.remove(oldest)
+                            }
+                        }
+                        mappedBlocks
                     } finally {
-                        bmp.recycle()
+                        cropBmp.recycle()
                     }
                 }
 

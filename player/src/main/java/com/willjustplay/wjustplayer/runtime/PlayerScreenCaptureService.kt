@@ -529,6 +529,120 @@ class PlayerScreenCaptureService : Service() {
             }
         }
 
+        data class OcrRegionCapture(
+            val bitmap: Bitmap?,
+            val cropX: Int,
+            val cropY: Int,
+            val cropW: Int,
+            val cropH: Int,
+            val fullW: Int,
+            val fullH: Int,
+            val isCropped: Boolean,
+            val fingerprint: Long
+        )
+
+        /** Fast, low-RAM region-direct OCR capture with 64-point pixel fingerprint cache skip. */
+        fun captureOcrRegion(
+            region: com.example.data.Region?,
+            liveW: Int,
+            liveH: Int,
+            skipIfFingerprintEquals: Long? = null
+        ): OcrRegionCapture? {
+            activeInstance?.checkAndHandleRotationThrottled()
+            synchronized(frameLock) {
+                val bmp = latestBitmap ?: return null
+                if (bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) return null
+                val fullW = bmp.width
+                val fullH = bmp.height
+                val safeLiveW = liveW.coerceAtLeast(1)
+                val safeLiveH = liveH.coerceAtLeast(1)
+                val mapped = if (region != null && (fullW != safeLiveW || fullH != safeLiveH)) {
+                    val sx = fullW.toDouble() / safeLiveW.toDouble()
+                    val sy = fullH.toDouble() / safeLiveH.toDouble()
+                    com.example.data.Region(
+                        left = (region.left * sx).toInt().coerceIn(0, (fullW - 1).coerceAtLeast(0)),
+                        top = (region.top * sy).toInt().coerceIn(0, (fullH - 1).coerceAtLeast(0)),
+                        right = (region.right * sx).toInt().coerceIn(1, fullW),
+                        bottom = (region.bottom * sy).toInt().coerceIn(1, fullH)
+                    )
+                } else {
+                    region
+                }
+
+                val cropX: Int
+                val cropY: Int
+                val cropW: Int
+                val cropH: Int
+                if (mapped != null && mapped.width >= 8 && mapped.height >= 8) {
+                    cropX = mapped.left.coerceIn(0, (fullW - 1).coerceAtLeast(0))
+                    cropY = mapped.top.coerceIn(0, (fullH - 1).coerceAtLeast(0))
+                    cropW = mapped.width.coerceAtMost(fullW - cropX).coerceAtLeast(1)
+                    cropH = mapped.height.coerceAtMost(fullH - cropY).coerceAtLeast(1)
+                } else {
+                    cropX = 0
+                    cropY = 0
+                    cropW = fullW
+                    cropH = fullH
+                }
+
+                var h = -3750763034362895579L
+                fun mix(v: Long) {
+                    h = (h xor v) * 1099511628211L
+                }
+                mix(cropX.toLong()); mix(cropY.toLong()); mix(cropW.toLong()); mix(cropH.toLong())
+                mix(fullW.toLong()); mix(fullH.toLong())
+                val cols = 8
+                val rows = 8
+                for (ry in 0 until rows) {
+                    val py = cropY + (((ry * 2 + 1) * cropH) / (rows * 2)).coerceIn(0, cropH - 1)
+                    for (rx in 0 until cols) {
+                        val px = cropX + (((rx * 2 + 1) * cropW) / (cols * 2)).coerceIn(0, cropW - 1)
+                        val p = bmp.getPixel(px, py)
+                        val q = (((p ushr 19) and 0x1F) shl 10) or
+                            (((p ushr 11) and 0x1F) shl 5) or
+                            ((p ushr 3) and 0x1F)
+                        mix(q.toLong())
+                    }
+                }
+
+                val isCropped = !(cropX == 0 && cropY == 0 && cropW == fullW && cropH == fullH)
+                if (skipIfFingerprintEquals != null && h == skipIfFingerprintEquals) {
+                    return OcrRegionCapture(
+                        bitmap = null,
+                        cropX = cropX,
+                        cropY = cropY,
+                        cropW = cropW,
+                        cropH = cropH,
+                        fullW = fullW,
+                        fullH = fullH,
+                        isCropped = isCropped,
+                        fingerprint = h
+                    )
+                }
+
+                val copied = try {
+                    if (isCropped) {
+                        Bitmap.createBitmap(bmp, cropX, cropY, cropW, cropH)
+                    } else {
+                        bmp.copy(Bitmap.Config.ARGB_8888, false)
+                    }
+                } catch (_: Throwable) {
+                    return null
+                }
+                return OcrRegionCapture(
+                    bitmap = copied,
+                    cropX = cropX,
+                    cropY = cropY,
+                    cropW = cropW,
+                    cropH = cropH,
+                    fullW = fullW,
+                    fullH = fullH,
+                    isCropped = isCropped,
+                    fingerprint = h
+                )
+            }
+        }
+
         /**
          * Non-intrusive, ultra-low-RAM JPEG snapshot for Telegram / Discord `/ss` and notifications:
          * never triggers rotation resizes or full-res Bitmap copies while a macro is running.

@@ -728,6 +728,27 @@ fun ActionEditorSheet(
                         }
                     }
 
+                    if (a.compareMode.isNumeric) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text("Lanjut cepat jika angka lain terbaca", style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    "Langsung ke cabang Tidak Cocok saat angka statis bukan target (matikan jika menunggu timer berubah)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = a.fastExitOnMismatch,
+                                onCheckedChange = { draft = a.copy(fastExitOnMismatch = it) }
+                            )
+                        }
+                    }
+
                     HorizontalDivider()
                     BranchSectionEditor(
                         title = "Saat Teks / Nilai Cocok (Jika Ditemukan)",

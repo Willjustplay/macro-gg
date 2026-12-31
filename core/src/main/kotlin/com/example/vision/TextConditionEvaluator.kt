@@ -7,13 +7,14 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
-/** A recognized OCR text element with its real-screen bounding rectangle. */
+/** A recognized OCR text element with its real-screen bounding rectangle and ML Kit confidence (0..1). */
 data class OcrBlock(
     val text: String,
     val left: Int,
     val top: Int,
     val right: Int,
-    val bottom: Int
+    val bottom: Int,
+    val confidence: Float = 1f
 ) {
     val width: Int get() = (right - left).coerceAtLeast(1)
     val height: Int get() = (bottom - top).coerceAtLeast(1)
@@ -29,42 +30,113 @@ data class TextMatchOutcome(
     val parsedNumber: Double? = null,
     val allText: String = "",
     val allNumbers: List<Double> = emptyList(),
-    val matchedBlock: OcrBlock? = null
+    val matchedBlock: OcrBlock? = null,
+    val bestConfidence: Float = 0f
 )
 
 /**
  * Pure-Kotlin evaluator for [TextAction] supporting:
  * - Case-insensitive & OCR-tolerant text contains / exact match across lines and merged horizontal rows
- * - Numeric comparison (<, <=, >, >=, =) with robust parsing of:
- *   - Plain integers, decimals, and negative numbers
+ * - Numeric comparison (<, <=, >, >=, =) with symbol-resistant parsing of:
+ *   - Plain integers, decimals, and true unary negative numbers (without turning ranges like `10-20` or `Lv-5` negative)
  *   - Space-separated game HUD thousands (e.g. "450 000", "1 250 000")
  *   - Comma & Indonesian/European dot thousands (e.g. "1,250", "500.000", "1.250.000", "450, 000")
- *   - K / M / B suffixes (e.g. "12.5K", "2M", "1.5B")
- *   - Common game-font OCR digit confusions (O/o/Q -> 0, I/l/| -> 1, S/s -> 5, Z/z -> 2, inner B -> 8)
+ *   - K / M / B suffixes (e.g. "12.5K", "2M", "1.5B") while ignoring duration units like "10s" or "5m 30s"
+ *   - Strict digit-dominant OCR repair (O->0, I/l->1, S->5, Z->2, inner B->8) that rejects icon/border symbols
+ *     (`|`, `$`, `©`, `★`, `•`, etc.) and embedded digits inside words (`B0SS`, `G0LD`, `C1AIM`).
  */
 object TextConditionEvaluator {
 
-    // Matches either space-grouped thousands (e.g. "450 000", "1 250 000.5") or standard numeric tokens
-    private val numberRegex = Regex("""-?(?:\d{1,3}(?: \d{3})+(?:[.,]\d+)?|\d[\d.,]*)\s*[KkMmBb]?""")
+    // Deterministic numeric extractor used after word-embedded digit scrubbing & unary-minus validation
+    private val coreNumberRegex = Regex("""-?(?:\d{1,3}(?: \d{3})+(?:[.,]\d+)?|\d[\d.,]*)(?:\s*[KkMmBb](?![A-Za-z0-9]))?""")
     private val whitespaceRegex = Regex("""\s+""")
     private val spacedSepRegex = Regex("""(?<=\d[.,])\s+(?=\d{3}(?!\d))""")
-    private val candidateTokenRegex = Regex("""[+-]?[0-9OoQqIl|SsZzBb.,]+[KkMmBb]?""")
+    // Token-bounded numeric candidate (NO '|' pipe symbol — pipe is a UI border/divider, never digit 1!)
+    private val candidateTokenRegex = Regex("""(?<![A-Za-z0-9])[+-]?[0-9OoQqIlSsZzBb.,]+[KkMmBb]?(?![A-Za-z0-9])""")
     private val trailingZeroGroupRegex = Regex("""(?<=\d)\s+([OoQq0]{3})(?![0-9A-Za-z])""")
+    // Matches alphanumeric tokens containing both letters and digits so we can scrub OCR-misread words
+    // like "B0SS", "G0LD", "C1AIM", "W1N" while keeping valid "HP500K" or "coins100".
+    private val alphaNumWordRegex = Regex("""[A-Za-z]+[0-9]+[A-Za-z]+""")
+    // Strips duration "5m 30s" / "2m 10s" minute indicator so lowercase 'm' before seconds is not parsed as Million
+    private val durationMinSecRegex = Regex("""(?<=\d)m(?=\s+\d+\s*s\b)""")
+    // Non-numeric HUD icons, currency glyphs, borders, bullets, and brackets that frequently glue onto digits
+    private val noiseSymbolRegex = Regex("""[|¦§¤¢€£¥$©®°•·★☆♦♣♠♥✓✔✕✖✗✘▲▼◀▶→←↑↓\[\]{}()<>@#*^~_\\]""")
+
+    private const val MIN_NUMERIC_BLOCK_CONF = 0.45f
+    private const val MIN_SINGLE_DIGIT_BLOCK_CONF = 0.65f
+
+    private fun scrubEmbeddedWordDigits(text: String): String =
+        alphaNumWordRegex.replace(text) { m ->
+            val w = m.value
+            val firstDigit = w.indexOfFirst { it.isDigit() }
+            val lastDigit = w.indexOfLast { it.isDigit() }
+            val trailing = w.substring(lastDigit + 1)
+            val digitSpan = w.substring(firstDigit, lastDigit + 1)
+            val allDigitsInSpan = digitSpan.all { it.isDigit() }
+            // Preserve genuine prefix+number+magnitude tokens like "HP500K", "Gold2M", "x10s"
+            if (allDigitsInSpan && trailing.length == 1 && trailing[0] in "KkMmBbsx") {
+                " ; ${digitSpan}${trailing}"
+            } else {
+                " ; "
+            }
+        }
 
     fun extractNumbers(raw: String): List<Double> {
         if (raw.isBlank()) return emptyList()
         val prepared = prepareNumericText(raw)
         val out = ArrayList<Double>()
-        for (m in numberRegex.findAll(prepared)) {
-            parseSmartNumber(m.value)?.let { out += it }
+        for (m in coreNumberRegex.findAll(prepared)) {
+            var token = m.value
+            val startIdx = m.range.first
+            // Only keep leading '-' if it is a genuine unary minus (not a range "10-20" or label "Lv-5")
+            if (token.startsWith("-") && startIdx > 0) {
+                val prevCh = prepared[startIdx - 1]
+                if (prevCh.isLetterOrDigit()) {
+                    token = token.drop(1)
+                }
+            }
+            if (token.isBlank()) continue
+            parseSmartNumber(token)?.let { out += it }
         }
         return out
     }
 
     /**
-     * Normalizes dashes/spaces and repairs common game-font OCR digit confusions ONLY inside
-     * tokens that already look predominantly numeric (preserving normal words like "BOSS" or "GOLD"
-     * and preserving trailing K/M/B magnitude suffixes).
+     * Returns true if [block] looks like a reliable numeric OCR block rather than an icon/symbol
+     * hallucination from ML Kit (low confidence, symbol-dominated noise, or isolated low-conf 1-digit glyph).
+     */
+    internal fun isReliableNumericBlock(block: OcrBlock): Boolean {
+        val txt = block.text.trim()
+        if (txt.isEmpty()) return false
+        val conf = if (block.confidence.isFinite() && block.confidence > 0f) block.confidence else 1f
+        if (conf < MIN_NUMERIC_BLOCK_CONF) return false
+
+        var digits = 0
+        var letters = 0
+        var noiseSymbols = 0
+        for (ch in txt) {
+            when {
+                ch.isDigit() -> digits++
+                ch.isLetter() -> letters++
+                ch.isWhitespace() || ch == '.' || ch == ',' || ch == '-' || ch == '+' || ch == ':' || ch == '/' || ch == '%' -> Unit
+                else -> noiseSymbols++
+            }
+        }
+        // Reject blocks overwhelmed by stray symbols/icons (e.g. "$#@|8" or "★•|0")
+        if (noiseSymbols >= 2 && noiseSymbols > digits) return false
+
+        // Single-character digit-only blocks ("0", "1", "8", "5") are the #1 signature of misread coin/border icons:
+        // require stronger ML Kit confidence to accept them.
+        if (digits == 1 && letters == 0 && txt.length <= 2 && conf < MIN_SINGLE_DIGIT_BLOCK_CONF) {
+            return false
+        }
+        return true
+    }
+
+    /**
+     * Normalizes dashes/spaces, removes UI border/icon noise symbols, protects alphabetic words with
+     * OCR-misread inner digits (like `B0SS`), and repairs game-font OCR digit confusions ONLY inside
+     * standalone, predominantly numeric tokens.
      */
     internal fun prepareNumericText(raw: String): String {
         var text = raw
@@ -75,7 +147,17 @@ object TextConditionEvaluator {
             .replace('–', '-')
             .replace('—', '-')
 
-        // Repair individual tokens that contain at least one real digit plus OCR-confusable glyphs
+        // Separate HUD icons, pipes, brackets, and currency signs using a hard delimiter so
+        // adjacent numbers like "100|200" never fuse into space-grouped thousands ("100 200").
+        text = noiseSymbolRegex.replace(text, " ; ")
+
+        // Remove digits embedded inside alphabetic words ("B0SS", "G0LD", "C1AIM", "W1N")
+        text = scrubEmbeddedWordDigits(text)
+
+        // Prevent "5m 30s" from treating 'm' as Million or merging into thousands
+        text = durationMinSecRegex.replace(text, " ; ")
+
+        // Repair individual standalone tokens that are strongly digit-dominant
         text = candidateTokenRegex.replace(text) { match ->
             repairSingleNumericToken(match.value)
         }
@@ -97,21 +179,42 @@ object TextConditionEvaluator {
     }
 
     private fun repairSingleNumericToken(token: String): String {
-        var digitCount = 0
-        for (c in token) if (c.isDigit()) digitCount++
-        if (digitCount == 0) return token
-
-        // Separate optional trailing K/M/B magnitude suffix (only if preceded by a digit or digit-like char)
+        if (token.isEmpty()) return token
+        // Separate optional trailing K/M/B magnitude suffix (only if preceded by digit/sep/confusable)
         val lastChar = token.last()
         val hasMultiplierSuffix = token.length >= 2 && lastChar in "KkMmBb"
         val coreEnd = if (hasMultiplierSuffix) token.length - 1 else token.length
+
+        var digitCount = 0
+        var letterCount = 0
+        for (i in 0 until coreEnd) {
+            val c = token[i]
+            if (c.isDigit()) digitCount++
+            else if (c.isLetter()) letterCount++
+        }
+        // Must already contain at least 2 real digits AND be strongly digit-dominant (>= 2x digits vs letters)
+        // so short labels/units like "S1", "B1", "1s", "5o", "B0SS", "l0" are NEVER corrupted into fake numbers!
+        if (letterCount == 0) return token
+        if (digitCount < 2 || digitCount < letterCount * 2) return token
+
+        // Protect trailing duration/degree lowercase units (e.g. "10s", "120s", "90o", "30l", "10z")
+        val coreLast = token[coreEnd - 1]
+        if (!hasMultiplierSuffix && coreLast in "soqlz") {
+            return token
+        }
+
+        // Protect leading lowercase 's'/'b'/'z'/'q' (rarely a game-font digit, commonly word/unit noise)
+        val firstCoreIdx = if (token[0] == '+' || token[0] == '-') 1 else 0
+        if (firstCoreIdx < coreEnd && token[firstCoreIdx] in "sbzq") {
+            return token
+        }
 
         val sb = StringBuilder(token.length)
         for (i in 0 until coreEnd) {
             val c = token[i]
             val mapped = when (c) {
                 'O', 'o', 'Q', 'q' -> '0'
-                'I', 'l', '|' -> '1'
+                'I', 'l' -> '1'
                 'S', 's' -> '5'
                 'Z', 'z' -> '2'
                 'B' -> '8'
@@ -120,7 +223,6 @@ object TextConditionEvaluator {
             sb.append(mapped)
         }
         if (hasMultiplierSuffix) {
-            // If trailing 'b' is lowercase and preceded by >=2 digits with no dot, could be 'B' suffix (keep)
             sb.append(lastChar)
         }
         return sb.toString()
@@ -229,12 +331,15 @@ object TextConditionEvaluator {
                     } else {
                         "${b.text.trim()} ${cur.text.trim()}"
                     }
+                    val c1 = if (cur.confidence.isFinite() && cur.confidence > 0f) cur.confidence else 1f
+                    val c2 = if (b.confidence.isFinite() && b.confidence > 0f) b.confidence else 1f
                     merged[i] = OcrBlock(
                         text = orderedText.trim(),
                         left = min(cur.left, b.left),
                         top = min(cur.top, b.top),
                         right = max(cur.right, b.right),
-                        bottom = max(cur.bottom, b.bottom)
+                        bottom = max(cur.bottom, b.bottom),
+                        confidence = min(c1, c2)
                     )
                     attached = true
                     break
@@ -263,18 +368,26 @@ object TextConditionEvaluator {
     }
 
     fun evaluate(action: TextAction, blocks: List<OcrBlock>): TextMatchOutcome {
-        val mergedLines = mergeSameLineBlocks(blocks)
+        val effectiveBlocks = if (action.compareMode.isNumeric) {
+            blocks.filter(::isReliableNumericBlock)
+        } else {
+            blocks
+        }
+        val mergedLines = mergeSameLineBlocks(effectiveBlocks)
         val joinedText = mergedLines.joinToString(" ") { it.text.trim() }.trim()
         val lineNums = mergedLines.flatMap { extractNumbers(it.text) }
-        val blockNums = blocks.flatMap { extractNumbers(it.text) }
+        val blockNums = effectiveBlocks.flatMap { extractNumbers(it.text) }
         val allNums = if (lineNums.isNotEmpty()) lineNums else blockNums
+        val bestConf = mergedLines.maxOfOrNull {
+            if (it.confidence.isFinite() && it.confidence > 0f) it.confidence else 1f
+        } ?: 0f
 
         if (!action.compareMode.isNumeric) {
             val needle = normalizeWhitespace(action.query)
             if (needle.isEmpty()) {
-                return TextMatchOutcome(matched = false, allText = joinedText, allNumbers = allNums)
+                return TextMatchOutcome(matched = false, allText = joinedText, allNumbers = allNums, bestConfidence = bestConf)
             }
-            val candidates = (blocks + mergedLines).distinctBy { "${it.text}|${it.left}|${it.top}" }
+            val candidates = (effectiveBlocks + mergedLines).distinctBy { "${it.text}|${it.left}|${it.top}" }
 
             // Pass 1: clean case-insensitive, whitespace-normalized match
             for (b in candidates) {
@@ -290,7 +403,8 @@ object TextConditionEvaluator {
                         matchedText = t,
                         allText = joinedText,
                         allNumbers = allNums,
-                        matchedBlock = b
+                        matchedBlock = b,
+                        bestConfidence = b.confidence
                     )
                 }
             }
@@ -308,7 +422,8 @@ object TextConditionEvaluator {
                     matchedText = normJoined,
                     allText = joinedText,
                     allNumbers = allNums,
-                    matchedBlock = mergedLines.firstOrNull() ?: blocks.firstOrNull()
+                    matchedBlock = mergedLines.firstOrNull() ?: effectiveBlocks.firstOrNull(),
+                    bestConfidence = bestConf
                 )
             }
 
@@ -328,7 +443,8 @@ object TextConditionEvaluator {
                             matchedText = b.text.trim(),
                             allText = joinedText,
                             allNumbers = allNums,
-                            matchedBlock = b
+                            matchedBlock = b,
+                            bestConfidence = b.confidence
                         )
                     }
                 }
@@ -344,7 +460,8 @@ object TextConditionEvaluator {
                         matchedText = normJoined,
                         allText = joinedText,
                         allNumbers = allNums,
-                        matchedBlock = mergedLines.firstOrNull() ?: blocks.firstOrNull()
+                        matchedBlock = mergedLines.firstOrNull() ?: effectiveBlocks.firstOrNull(),
+                        bestConfidence = bestConf
                     )
                 }
             }
@@ -352,14 +469,20 @@ object TextConditionEvaluator {
             return TextMatchOutcome(
                 matched = false,
                 allText = joinedText,
-                allNumbers = allNums
+                allNumbers = allNums,
+                bestConfidence = bestConf
             )
         } else {
             val target = action.targetNumber
             // Evaluate merged same-line blocks only so split thousands ("450" + "000" -> 450000)
             // are compared as one whole number without false-matching on individual fragments.
+            var bestNumericConf = 0f
             for (b in mergedLines) {
                 val nums = extractNumbers(b.text)
+                if (nums.isNotEmpty()) {
+                    val c = if (b.confidence.isFinite() && b.confidence > 0f) b.confidence else 1f
+                    if (c > bestNumericConf) bestNumericConf = c
+                }
                 for (n in nums) {
                     if (compareNumber(n, target, action.compareMode)) {
                         return TextMatchOutcome(
@@ -368,7 +491,8 @@ object TextConditionEvaluator {
                             parsedNumber = n,
                             allText = joinedText,
                             allNumbers = allNums,
-                            matchedBlock = b
+                            matchedBlock = b,
+                            bestConfidence = b.confidence
                         )
                     }
                 }
@@ -377,7 +501,8 @@ object TextConditionEvaluator {
                 matched = false,
                 parsedNumber = allNums.firstOrNull(),
                 allText = joinedText,
-                allNumbers = allNums
+                allNumbers = allNums,
+                bestConfidence = bestNumericConf
             )
         }
     }

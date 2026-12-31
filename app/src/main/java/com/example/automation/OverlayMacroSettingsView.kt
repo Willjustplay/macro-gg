@@ -3755,6 +3755,13 @@ class OverlayMacroSettingsView(
 
                 val timeoutF = addNumberRow(bodyContainer, "Batas waktu cari (ms)", action.timeoutMs.toString())
                 val delayF = addNumberRow(bodyContainer, "Jeda sesudah (ms)", action.delayAfterMs.toString())
+                val fastExitCheck = CheckBox(context).apply {
+                    text = "Lanjut cepat jika angka lain terbaca"
+                    isChecked = action.fastExitOnMismatch
+                    setTextColor(Color.parseColor("#CBD5E1"))
+                    textSize = 11.5f
+                }
+                numBox.addView(fastExitCheck)
 
                 bodyContainer.addView(dividerLine())
                 bodyContainer.addView(sectionLabel("Jika Cocok (Then)"))
@@ -3807,6 +3814,7 @@ class OverlayMacroSettingsView(
                             targetNumber = parsedNum,
                             timeoutMs = (timeoutF.text.toString().toLongOrNull() ?: txtCur.timeoutMs).coerceAtLeast(0L),
                             delayAfterMs = (delayF.text.toString().toLongOrNull() ?: txtCur.delayAfterMs).coerceAtLeast(0L),
+                            fastExitOnMismatch = fastExitCheck.isChecked,
                             clickOnFound = clickCheck.isChecked,
                             foundMode = foundMode,
                             notFound = notFoundMode,

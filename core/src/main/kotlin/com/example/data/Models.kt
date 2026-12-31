@@ -759,6 +759,12 @@ data class TextAction(
     /** Screen area to read OCR text from. null = whole screen. */
     val region: Region? = null,
     val timeoutMs: Long = 3000,
+    /**
+     * When true (default) and [compareMode] is numeric, exits quickly once a clear non-matching
+     * number is read stably instead of polling until [timeoutMs] expires. Set false when waiting
+     * for a live countdown/changing counter to reach the target within [timeoutMs].
+     */
+    val fastExitOnMismatch: Boolean = true,
     val clickOnFound: Boolean = false,
     val thenActions: List<Action> = emptyList(),
     val foundMode: NotFoundMode = NotFoundMode.CONTINUE,

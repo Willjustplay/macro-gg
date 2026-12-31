@@ -313,7 +313,165 @@ class TextDetectionTest {
         assertEquals(listOf(false, true), calls)
         assertEquals(listOf(700 to 800), clicks)
 
-        // Wide narrow HUD strip (500x40) must be upscaled (> 1f) unlike the old width<420 bug
+        // Wide narrow HUD strip (500x40) must be upscaled (>= 3f) while staying pixel-budget efficient
         assertTrue(com.example.vision.ScreenTextRecognizer.computeAdaptiveScale(500, 40, isCropped = true) >= 3.0f)
+    }
+
+    @Test
+    fun rejectsSymbolsBordersWordsAndLowConfidenceIconsAsNumbers() {
+        // Pipes / UI borders must never become digit 1
+        assertEquals(listOf(50.0), TextConditionEvaluator.extractNumbers("|50|"))
+        assertEquals(listOf(100.0, 200.0), TextConditionEvaluator.extractNumbers("100|200"))
+        assertEquals(listOf(450_000.0), TextConditionEvaluator.extractNumbers("| 450 000 |"))
+
+        // Duration units and glued word prefixes must never corrupt digits
+        assertEquals(listOf(10.0), TextConditionEvaluator.extractNumbers("10s"))
+        assertEquals(listOf(120.0), TextConditionEvaluator.extractNumbers("120s"))
+        assertEquals(listOf(5.0, 30.0), TextConditionEvaluator.extractNumbers("5m 30s"))
+        assertEquals(listOf(100.0), TextConditionEvaluator.extractNumbers("coins100"))
+        assertEquals(listOf(1.0), TextConditionEvaluator.extractNumbers("BOSS1"))
+        assertEquals(listOf(2.0), TextConditionEvaluator.extractNumbers("skill2"))
+        assertEquals(listOf(5.0), TextConditionEvaluator.extractNumbers("bonus5"))
+        assertEquals(listOf(1.0), TextConditionEvaluator.extractNumbers("S1"))
+        assertEquals(listOf(1.0), TextConditionEvaluator.extractNumbers("B1"))
+        assertEquals(listOf(500_000.0), TextConditionEvaluator.extractNumbers("HP500K"))
+
+        // OCR-misread letters inside words must never emit phantom 0/1/8055 numbers
+        assertEquals(emptyList<Double>(), TextConditionEvaluator.extractNumbers("B0SS"))
+        assertEquals(emptyList<Double>(), TextConditionEvaluator.extractNumbers("G0LD"))
+        assertEquals(emptyList<Double>(), TextConditionEvaluator.extractNumbers("C1AIM"))
+        assertEquals(emptyList<Double>(), TextConditionEvaluator.extractNumbers("W1N"))
+
+        // Range/label hyphens must NOT become negative numbers
+        assertEquals(listOf(10.0, 20.0), TextConditionEvaluator.extractNumbers("10-20"))
+        assertEquals(listOf(5.0), TextConditionEvaluator.extractNumbers("Lv-5"))
+        assertEquals(listOf(500.0), TextConditionEvaluator.extractNumbers("HP - 500"))
+        assertEquals(listOf(-5.5), TextConditionEvaluator.extractNumbers("Delta -5.5"))
+
+        // Currency / HUD icons adjacent to numbers
+        assertEquals(listOf(100.0), TextConditionEvaluator.extractNumbers("$100"))
+        assertEquals(listOf(50.0), TextConditionEvaluator.extractNumbers("©50"))
+        assertEquals(listOf(250.0), TextConditionEvaluator.extractNumbers("★ 250"))
+
+        // Low-confidence single-digit icon hallucination must be ignored, while crisp high-confidence digit matches
+        val fakeIconOutcome = TextConditionEvaluator.evaluate(
+            TextAction(compareMode = TextCompareMode.LESS_THAN, targetNumber = 10.0),
+            listOf(
+                OcrBlock("8", 10, 10, 30, 30, confidence = 0.42f),
+                OcrBlock("$#@|5", 40, 10, 90, 30, confidence = 0.90f)
+            )
+        )
+        assertFalse(fakeIconOutcome.matched)
+        assertTrue(fakeIconOutcome.allNumbers.isEmpty())
+
+        val realDigitOutcome = TextConditionEvaluator.evaluate(
+            TextAction(compareMode = TextCompareMode.LESS_THAN, targetNumber = 10.0),
+            listOf(OcrBlock("8", 10, 10, 30, 30, confidence = 0.92f))
+        )
+        assertTrue(realDigitOutcome.matched)
+        assertEquals(8.0, realDigitOutcome.parsedNumber!!, 0.001)
+    }
+
+    @Test
+    fun numericTextActionSkipsEnhancedAndFastExitsOnStableNonMatchingNumber() = runTest {
+        var fakeClock = 0L
+        var totalSlept = 0L
+        val enhancedCalls = mutableListOf<Boolean>()
+        val clicks = mutableListOf<Pair<Int, Int>>()
+
+        val runtime = object : MacroRuntime {
+            override fun isStopped() = false
+            override suspend fun waitIfPaused() {}
+            override fun nowMs(): Long = fakeClock
+            override suspend fun sleep(ms: Long) {
+                fakeClock += ms
+                totalSlept += ms
+            }
+            override suspend fun click(x: Int, y: Int, durationMs: Long): Boolean {
+                clicks += x to y
+                return true
+            }
+            override suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long) = true
+            override suspend fun playRecordedGesture(gesture: RecordedGesture, speed: Float) = true
+            override fun captureFrame(): Frame? = null
+            override fun samplePixelArgb(x: Int, y: Int): Int? = null
+            override suspend fun recognizeText(region: Region?, enhanced: Boolean, numericHint: Boolean): List<OcrBlock> {
+                enhancedCalls += enhanced
+                // Static non-matching number 120 000 with crisp confidence
+                return listOf(OcrBlock("120 000", 100, 40, 220, 75, confidence = 0.95f))
+            }
+            override fun loadTemplate(name: String): PreparedTemplate? = null
+            override fun log(level: LogLevel, message: String) {}
+        }
+
+        val macro = Macro(
+            loopCount = 1,
+            actions = listOf(
+                TextAction(
+                    compareMode = TextCompareMode.GREATER_THAN,
+                    targetNumber = 500_000.0,
+                    timeoutMs = 3000L,
+                    fastExitOnMismatch = true,
+                    thenActions = listOf(ClickAction(x = 1, y = 1, delayAfterMs = 0)),
+                    elseActions = listOf(ClickAction(x = 999, y = 888, delayAfterMs = 0)),
+                    delayAfterMs = 0
+                )
+            )
+        )
+
+        MacroRunner(runtime).run(macro)
+
+        // Must NOT waste time calling enhanced=true when fast pass already read confident 120 000
+        assertEquals(listOf(false, false), enhancedCalls)
+        // Must fast-exit in ~85ms instead of stalling for full 3000ms timeout
+        assertTrue("Expected fast exit well under 3000ms, slept=${totalSlept}ms", totalSlept < 500L)
+        assertEquals(listOf(999 to 888), clicks)
+    }
+
+    @Test
+    fun numericTextActionStillWaitsForCountdownWhenFastExitDisabled() = runTest {
+        var fakeClock = 0L
+        var pollIndex = 0
+        val clicks = mutableListOf<Pair<Int, Int>>()
+
+        val runtime = object : MacroRuntime {
+            override fun isStopped() = false
+            override suspend fun waitIfPaused() {}
+            override fun nowMs(): Long = fakeClock
+            override suspend fun sleep(ms: Long) { fakeClock += ms }
+            override suspend fun click(x: Int, y: Int, durationMs: Long): Boolean {
+                clicks += x to y
+                return true
+            }
+            override suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long) = true
+            override suspend fun playRecordedGesture(gesture: RecordedGesture, speed: Float) = true
+            override fun captureFrame(): Frame? = null
+            override fun samplePixelArgb(x: Int, y: Int): Int? = null
+            override suspend fun recognizeText(region: Region?, enhanced: Boolean, numericHint: Boolean): List<OcrBlock> {
+                pollIndex++
+                val value = if (pollIndex >= 5) "0" else "3"
+                return listOf(OcrBlock(value, 100, 40, 140, 75, confidence = 0.94f))
+            }
+            override fun loadTemplate(name: String): PreparedTemplate? = null
+            override fun log(level: LogLevel, message: String) {}
+        }
+
+        val macro = Macro(
+            loopCount = 1,
+            actions = listOf(
+                TextAction(
+                    compareMode = TextCompareMode.NUMBER_EQUALS,
+                    targetNumber = 0.0,
+                    timeoutMs = 3000L,
+                    fastExitOnMismatch = false,
+                    thenActions = listOf(ClickAction(x = 777, y = 666, delayAfterMs = 0)),
+                    elseActions = listOf(ClickAction(x = 1, y = 1, delayAfterMs = 0)),
+                    delayAfterMs = 0
+                )
+            )
+        )
+
+        MacroRunner(runtime).run(macro)
+        assertEquals(listOf(777 to 666), clicks)
     }
 }
