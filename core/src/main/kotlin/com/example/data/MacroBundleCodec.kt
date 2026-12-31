@@ -569,6 +569,23 @@ object MacroBundleCodec {
             }
             out
         }
+        val remappedDelayWatchers = if (macro.delayWatchers.isEmpty()) {
+            emptyMap()
+        } else {
+            val out = LinkedHashMap<String, DelayWatchConfig>(macro.delayWatchers.size)
+            for ((oldActionId, cfg) in macro.delayWatchers) {
+                val mappedId = actionIdMap[oldActionId] ?: oldActionId
+                out[mappedId] = cfg.copy(
+                    rules = cfg.rules.map { rule ->
+                        rule.copy(
+                            id = idGenerator(),
+                            onMatchActions = remapList(rule.onMatchActions)
+                        )
+                    }
+                )
+            }
+            out
+        }
         return macro.copy(
             id = newMacroId,
             originId = macro.originId.ifBlank { macro.id },
@@ -580,7 +597,8 @@ object MacroBundleCodec {
                 switchActions = remapList(macro.accountSwitch.switchActions)
             ),
             actionRemoteControls = remappedRemoteControls,
-            actionCalibrations = remappedActionCalibrations
+            actionCalibrations = remappedActionCalibrations,
+            delayWatchers = remappedDelayWatchers
         )
     }
 

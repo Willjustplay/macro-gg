@@ -1409,6 +1409,8 @@ data class Macro(
     val actionRemoteControls: Map<String, ActionRemoteControl> = emptyMap(),
     /** Per-action player/locked calibration permissions (Image & Number OCR actions only) keyed by [Action.id]. */
     val actionCalibrations: Map<String, ActionCalibrationSpec> = emptyMap(),
+    /** Per-action delay watchers (monitor Images / Variables during WaitAction or Action.delayAfterMs) keyed by [Action.id]. */
+    val delayWatchers: Map<String, DelayWatchConfig> = emptyMap(),
     /** Optional external Wjust Vision AI Plugin configuration (off by default). */
     val aiConfig: AiPluginConfig = AiPluginConfig(),
     val createdAt: Long = System.currentTimeMillis(),

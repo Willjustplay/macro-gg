@@ -127,11 +127,15 @@ import com.example.data.ActionCalibrationSupport
 import com.example.data.ActionKind
 import com.example.data.ActionRemoteControl
 import com.example.data.ClickAction
+import com.example.data.DelayWatchConfig
+import com.example.data.DelayWatchSupport
 import com.example.data.RemoteActionMode
 import com.example.data.RemoteIdSanitizer
 import com.example.data.pruneOrphanActionCalibrations
+import com.example.data.pruneOrphanDelayWatchers
 import com.example.data.withActionCalibration
 import com.example.data.withActionRemoteControl
+import com.example.data.withDelayWatcher
 import com.example.data.ColorAction
 import com.example.data.ContainerRef
 import com.example.data.ExitAppAction
@@ -153,6 +157,7 @@ import com.example.data.actionsForBranch
 import com.example.data.childList
 import com.example.data.create
 import com.example.data.duplicateAction
+import com.example.data.findAnyAction
 import com.example.data.insertInto
 import com.example.data.isStuckAction
 import com.example.data.kind
@@ -202,6 +207,7 @@ fun MacroEditorScreen(
     var pendingDeleteBranch by remember { mutableStateOf<MacroBranch?>(null) }
     var movingBranchAction by remember { mutableStateOf<Action?>(null) }
     var editingAction by remember { mutableStateOf<Action?>(null) }
+    var editingDelayWatchParentActionId by remember { mutableStateOf<String?>(null) }
     var quickSwapImageAction by remember { mutableStateOf<Action?>(null) }
     var addTargetRef by remember { mutableStateOf<ContainerRef?>(null) }
     var showMacroSettings by remember { mutableStateOf(false) }
@@ -246,7 +252,11 @@ fun MacroEditorScreen(
         dragPreviewActions = null
         val cur = latestMacro
         when (latestEditorTab) {
-            0 -> latestOnUpdateMacro(cur.updateBranchActions(latestSelectedBranchId, block).pruneOrphanActionCalibrations())
+            0 -> latestOnUpdateMacro(
+                cur.updateBranchActions(latestSelectedBranchId, block)
+                    .pruneOrphanActionCalibrations()
+                    .pruneOrphanDelayWatchers()
+            )
             1 -> {
                 val wasEmpty = cur.stuckActions.isEmpty()
                 val nextStuck = block(cur.stuckActions)
@@ -255,7 +265,7 @@ fun MacroEditorScreen(
                         stuckActions = nextStuck,
                         stuckRecoveryMode = if (wasEmpty && nextStuck.isNotEmpty()) StuckRecoveryMode.RUN_WATCHDOG_ACTIONS else cur.stuckRecoveryMode,
                         autoRecoverStuckSec = if (wasEmpty && nextStuck.isNotEmpty() && cur.autoRecoverStuckSec <= 0) 60 else cur.autoRecoverStuckSec
-                    ).pruneOrphanActionCalibrations()
+                    ).pruneOrphanActionCalibrations().pruneOrphanDelayWatchers()
                 )
             }
             3 -> {
@@ -267,7 +277,7 @@ fun MacroEditorScreen(
                             enabled = if (wasEmpty && nextSwitch.isNotEmpty()) true else cur.accountSwitch.enabled,
                             switchActions = nextSwitch
                         )
-                    ).pruneOrphanActionCalibrations()
+                    ).pruneOrphanActionCalibrations().pruneOrphanDelayWatchers()
                 )
             }
         }
@@ -983,6 +993,7 @@ fun MacroEditorScreen(
                         imageByName = imageByName,
                         actionRemoteControls = macro.actionRemoteControls,
                         actionCalibrations = macro.actionCalibrations,
+                        delayWatchers = macro.delayWatchers,
                         modifier = Modifier.animateItem(
                             placementSpec = if (isDragging) null else spring(stiffness = Spring.StiffnessMediumLow)
                         ),
@@ -1155,6 +1166,61 @@ fun MacroEditorScreen(
                 .toSet(),
             macroRemoteIdHint = macro.remoteId,
             actionCalibration = macro.actionCalibrations[act.id],
+            delayWatchConfig = macro.delayWatchers[act.id],
+            knownVariableNames = remember(macro) { DelayWatchSupport.knownVariableNames(macro) },
+            onLaunchCropForDelayWatchRule = { updatedDraft, updatedCfg, ruleId ->
+                val updatedMacro = macro
+                    .updateAnyAction(updatedDraft.id) { updatedDraft }
+                    .withDelayWatcher(updatedDraft.id, updatedCfg)
+                onUpdateMacro(updatedMacro)
+                editingAction = null
+                editingDelayWatchParentActionId = null
+                onLaunchCropOverlay(updatedMacro, DelayWatchSupport.encodeRuleTargetId(updatedDraft.id, ruleId))
+            },
+            onPickRegionForDelayWatchRule = { updatedDraft, updatedCfg, ruleId ->
+                val updatedMacro = macro
+                    .updateAnyAction(updatedDraft.id) { updatedDraft }
+                    .withDelayWatcher(updatedDraft.id, updatedCfg)
+                onUpdateMacro(updatedMacro)
+                editingAction = null
+                editingDelayWatchParentActionId = null
+                onLaunchRegionPickerOverlay(updatedMacro, DelayWatchSupport.encodeRuleTargetId(updatedDraft.id, ruleId))
+            },
+            onPickChildTargetInDelayWatch = { updatedDraft, updatedCfg, childActionId ->
+                val updatedMacro = macro
+                    .updateAnyAction(updatedDraft.id) { updatedDraft }
+                    .withDelayWatcher(updatedDraft.id, updatedCfg)
+                onUpdateMacro(updatedMacro)
+                editingAction = null
+                editingDelayWatchParentActionId = null
+                onLaunchTargetPickerOverlay(updatedMacro, childActionId)
+            },
+            onEditChildActionInDelayWatch = { updatedDraft, updatedCfg, childAction ->
+                val updatedMacro = macro
+                    .updateAnyAction(updatedDraft.id) { updatedDraft }
+                    .withDelayWatcher(updatedDraft.id, updatedCfg)
+                onUpdateMacro(updatedMacro)
+                editingDelayWatchParentActionId = updatedDraft.id
+                editingAction = childAction
+            },
+            onSaveAll = { updated, remoteCtrl, calSpec, delayWatchCfg ->
+                val updatedMacro = macro
+                    .updateAnyAction(updated.id) { updated }
+                    .withActionRemoteControl(updated.id, remoteCtrl)
+                    .withActionCalibration(updated, calSpec)
+                    .withDelayWatcher(updated.id, delayWatchCfg)
+                    .pruneOrphanActionCalibrations()
+                    .pruneOrphanDelayWatchers()
+                onUpdateMacro(updatedMacro)
+                val parentId = editingDelayWatchParentActionId
+                if (parentId != null && parentId != updated.id) {
+                    editingDelayWatchParentActionId = null
+                    editingAction = updatedMacro.findAnyAction(parentId)
+                } else {
+                    editingDelayWatchParentActionId = null
+                    editingAction = null
+                }
+            },
             onSaveFull = { updated, remoteCtrl, calSpec ->
                 val withAction = macro.updateAnyAction(updated.id) { updated }
                 onUpdateMacro(
@@ -1174,7 +1240,16 @@ fun MacroEditorScreen(
                 onUpdateMacro(macro.updateAnyAction(updated.id) { updated })
                 editingAction = null
             },
-            onDismiss = { editingAction = null }
+            onDismiss = {
+                val parentId = editingDelayWatchParentActionId
+                if (parentId != null && parentId != act.id) {
+                    editingDelayWatchParentActionId = null
+                    editingAction = macro.findAnyAction(parentId)
+                } else {
+                    editingDelayWatchParentActionId = null
+                    editingAction = null
+                }
+            }
         )
     }
 
@@ -1298,6 +1373,7 @@ private fun ActionNodeCard(
     imageByName: Map<String, ImageAsset>,
     actionRemoteControls: Map<String, ActionRemoteControl> = emptyMap(),
     actionCalibrations: Map<String, ActionCalibrationSpec> = emptyMap(),
+    delayWatchers: Map<String, DelayWatchConfig> = emptyMap(),
     modifier: Modifier = Modifier,
     isDragging: Boolean = false,
     dragOffsetY: Float = 0f,
@@ -1476,6 +1552,17 @@ private fun ActionNodeCard(
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.SemiBold,
                             color = calColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    val delayWatchBadge = DelayWatchSupport.badgeSummary(action, delayWatchers[action.id])
+                    if (delayWatchBadge != null) {
+                        Text(
+                            text = delayWatchBadge,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color(0xFFA78BFA),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -1715,6 +1802,7 @@ private fun ActionNodeCard(
                                             imageByName = imageByName,
                                             actionRemoteControls = actionRemoteControls,
                                             actionCalibrations = actionCalibrations,
+                                            delayWatchers = delayWatchers,
                                             modifier = Modifier.onGloballyPositioned { coords ->
                                                 childHeights[child.id] = coords.size.height
                                             },

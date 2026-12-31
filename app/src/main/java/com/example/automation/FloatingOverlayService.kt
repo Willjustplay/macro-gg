@@ -1060,7 +1060,8 @@ class FloatingOverlayService : Service() {
             },
             onCropForImageAction = { actionId ->
                 dismissMacroSettingsPanel()
-                launchScreenshotCrop(addToMacro = false, targetActionId = actionId, reopenSettingsActionId = actionId)
+                val reopenId = com.example.data.DelayWatchSupport.parseRuleTargetId(actionId)?.first ?: actionId
+                launchScreenshotCrop(addToMacro = false, targetActionId = actionId, reopenSettingsActionId = reopenId)
             },
             onCropExtraFrameForTrackAction = { actionId ->
                 dismissMacroSettingsPanel()
@@ -1101,7 +1102,8 @@ class FloatingOverlayService : Service() {
             },
             onPickRegionOnScreen = { actionId ->
                 dismissMacroSettingsPanel()
-                launchRegionPicker(actionId, reopenSettingsActionId = actionId)
+                val reopenId = com.example.data.DelayWatchSupport.parseRuleTargetId(actionId)?.first ?: actionId
+                launchRegionPicker(actionId, reopenSettingsActionId = reopenId)
             },
             onAddBranchClickTargetOnScreen = { parentId, slot, isStuckBranch ->
                 refreshScreenSize()

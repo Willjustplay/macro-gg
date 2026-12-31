@@ -186,7 +186,7 @@ fun Macro.updateBranchActions(branchId: String, transform: (List<Action>) -> Lis
         copy(branches = branches.map { b -> if (b.id == branchId) b.copy(actions = transform(b.actions)) else b })
     }
 
-/** Depth-first walk over main [Macro.actions], all named [Macro.branches], [Macro.stuckActions], and [Macro.accountSwitch] switchActions. */
+/** Depth-first walk over main [Macro.actions], all named [Macro.branches], [Macro.stuckActions], [Macro.accountSwitch] switchActions, and [Macro.delayWatchers] rule actions. */
 fun Macro.allActionsSequence(): Sequence<Action> = sequence {
     yieldAll(actions.walk())
     for (b in branches) {
@@ -194,6 +194,11 @@ fun Macro.allActionsSequence(): Sequence<Action> = sequence {
     }
     yieldAll(stuckActions.walk())
     yieldAll(accountSwitch.switchActions.walk())
+    for (cfg in delayWatchers.values) {
+        for (rule in cfg.rules) {
+            yieldAll(rule.onMatchActions.walk())
+        }
+    }
 }
 
 fun Macro.findAnyAction(id: String): Action? =
@@ -201,20 +206,27 @@ fun Macro.findAnyAction(id: String): Action? =
         ?: branches.firstNotNullOfOrNull { it.actions.findAction(id) }
         ?: stuckActions.findAction(id)
         ?: accountSwitch.switchActions.findAction(id)
+        ?: delayWatchers.values.asSequence()
+            .flatMap { it.rules.asSequence() }
+            .firstNotNullOfOrNull { it.onMatchActions.findAction(id) }
 
 /**
  * Finds [id] along with its immediate enclosing [Slot] (Then / Else / Body / null) across
- * Jalur Utama, all named [Macro.branches], [Macro.stuckActions], and [Macro.accountSwitch] switchActions.
+ * Jalur Utama, all named [Macro.branches], [Macro.stuckActions], [Macro.accountSwitch] switchActions,
+ * and [Macro.delayWatchers] rule actions.
  */
 fun Macro.findAnyActionWithSlot(id: String): Pair<Action, Slot?>? =
     actions.walkWithSlot().firstOrNull { it.first.id == id }
         ?: branches.firstNotNullOfOrNull { b -> b.actions.walkWithSlot().firstOrNull { it.first.id == id } }
         ?: stuckActions.walkWithSlot().firstOrNull { it.first.id == id }
         ?: accountSwitch.switchActions.walkWithSlot().firstOrNull { it.first.id == id }
+        ?: delayWatchers.values.asSequence()
+            .flatMap { it.rules.asSequence() }
+            .firstNotNullOfOrNull { r -> r.onMatchActions.walkWithSlot().firstOrNull { it.first.id == id } }
 
 /**
  * Inserts [action] into [ref] by automatically locating whichever container (Jalur Utama, named branch,
- * stuckActions, or accountSwitch.switchActions) owns [ref.parentId]. When [ref.parentId] is null,
+ * stuckActions, accountSwitch.switchActions, or delayWatchers) owns [ref.parentId]. When [ref.parentId] is null,
  * appends to [defaultBranchId] (empty = Jalur Utama).
  */
 fun Macro.insertIntoAnyContainer(
@@ -245,6 +257,18 @@ fun Macro.insertIntoAnyContainer(
                     switchActions = accountSwitch.switchActions.insertInto(ref, action)
                 )
             )
+        delayWatchers.values.any { cfg -> cfg.rules.any { it.onMatchActions.findAction(parentId) != null } } ->
+            copy(
+                delayWatchers = delayWatchers.mapValues { (_, cfg) ->
+                    cfg.copy(
+                        rules = cfg.rules.map { r ->
+                            if (r.onMatchActions.findAction(parentId) != null) {
+                                r.copy(onMatchActions = r.onMatchActions.insertInto(ref, action))
+                            } else r
+                        }
+                    )
+                }
+            )
         else -> updateBranchActions(defaultBranchId) { it.insertInto(ref, action) }
     }
 }
@@ -255,12 +279,17 @@ fun Macro.isStuckAction(id: String): Boolean =
 fun Macro.isSwitchAccountAction(id: String): Boolean =
     accountSwitch.switchActions.findAction(id) != null
 
-/** Returns the top-level action list that owns [actionId] (main, a named branch, stuckActions, or switchActions). */
+/** Returns the top-level action list that owns [actionId] (main, a named branch, stuckActions, switchActions, or a delay watcher rule). */
 fun Macro.ownerListForAction(actionId: String): List<Action> = when {
     actions.findAction(actionId) != null -> actions
     stuckActions.findAction(actionId) != null -> stuckActions
     accountSwitch.switchActions.findAction(actionId) != null -> accountSwitch.switchActions
-    else -> branches.firstOrNull { it.actions.findAction(actionId) != null }?.actions ?: actions
+    else -> branches.firstOrNull { it.actions.findAction(actionId) != null }?.actions
+        ?: delayWatchers.values.asSequence()
+            .flatMap { it.rules.asSequence() }
+            .firstOrNull { it.onMatchActions.findAction(actionId) != null }
+            ?.onMatchActions
+        ?: actions
 }
 
 fun Macro.updateAnyAction(id: String, transform: (Action) -> Action): Macro = when {
@@ -274,19 +303,41 @@ fun Macro.updateAnyAction(id: String, transform: (Action) -> Action): Macro = wh
     accountSwitch.switchActions.findAction(id) != null -> copy(
         accountSwitch = accountSwitch.copy(switchActions = accountSwitch.switchActions.updateAction(id, transform))
     )
+    delayWatchers.values.any { cfg -> cfg.rules.any { it.onMatchActions.findAction(id) != null } } -> copy(
+        delayWatchers = delayWatchers.mapValues { (_, cfg) ->
+            cfg.copy(
+                rules = cfg.rules.map { r ->
+                    if (r.onMatchActions.findAction(id) != null) {
+                        r.copy(onMatchActions = r.onMatchActions.updateAction(id, transform))
+                    } else r
+                }
+            )
+        }
+    )
     else -> this
 }
 
 fun Macro.removeAnyAction(id: String): Macro = when {
-    actions.findAction(id) != null -> copy(actions = actions.removeAction(id))
+    actions.findAction(id) != null -> copy(actions = actions.removeAction(id)).pruneOrphanDelayWatchers()
     branches.any { it.actions.findAction(id) != null } -> copy(
         branches = branches.map { b ->
             if (b.actions.findAction(id) != null) b.copy(actions = b.actions.removeAction(id)) else b
         }
-    )
-    stuckActions.findAction(id) != null -> copy(stuckActions = stuckActions.removeAction(id))
+    ).pruneOrphanDelayWatchers()
+    stuckActions.findAction(id) != null -> copy(stuckActions = stuckActions.removeAction(id)).pruneOrphanDelayWatchers()
     accountSwitch.switchActions.findAction(id) != null -> copy(
         accountSwitch = accountSwitch.copy(switchActions = accountSwitch.switchActions.removeAction(id))
+    ).pruneOrphanDelayWatchers()
+    delayWatchers.values.any { cfg -> cfg.rules.any { it.onMatchActions.findAction(id) != null } } -> copy(
+        delayWatchers = delayWatchers.mapValues { (_, cfg) ->
+            cfg.copy(
+                rules = cfg.rules.map { r ->
+                    if (r.onMatchActions.findAction(id) != null) {
+                        r.copy(onMatchActions = r.onMatchActions.removeAction(id))
+                    } else r
+                }
+            )
+        }
     )
     else -> this
 }
@@ -301,6 +352,17 @@ fun Macro.moveAnyAction(id: String, delta: Int): Macro = when {
     stuckActions.findAction(id) != null -> copy(stuckActions = stuckActions.moveAction(id, delta))
     accountSwitch.switchActions.findAction(id) != null -> copy(
         accountSwitch = accountSwitch.copy(switchActions = accountSwitch.switchActions.moveAction(id, delta))
+    )
+    delayWatchers.values.any { cfg -> cfg.rules.any { it.onMatchActions.findAction(id) != null } } -> copy(
+        delayWatchers = delayWatchers.mapValues { (_, cfg) ->
+            cfg.copy(
+                rules = cfg.rules.map { r ->
+                    if (r.onMatchActions.findAction(id) != null) {
+                        r.copy(onMatchActions = r.onMatchActions.moveAction(id, delta))
+                    } else r
+                }
+            )
+        }
     )
     else -> this
 }
@@ -322,14 +384,24 @@ fun Macro.moveActionToBranch(actionId: String, targetBranchId: String): Macro {
     ) {
         return this
     }
+    val movedIds = listOf(found).walk().map { it.id }.toHashSet()
+    val preservedWatchers = delayWatchers.filterKeys { it in movedIds }
     val removed = removeAnyAction(actionId)
-    return removed.updateBranchActions(cleanTarget) { it + found }
+    val moved = removed.updateBranchActions(cleanTarget) { it + found }
+    return if (preservedWatchers.isEmpty()) moved else moved.copy(delayWatchers = moved.delayWatchers + preservedWatchers)
 }
 
 fun Macro.imageNames(): Set<String> = buildSet {
     bannedImages.filter { it.isNotBlank() }.forEach { add(it) }
     accountSwitch.accounts.forEach { acc ->
         if (acc.fallbackImageName.isNotBlank()) add(acc.fallbackImageName)
+    }
+    delayWatchers.values.forEach { cfg ->
+        cfg.rules.forEach { r ->
+            if (r.conditionType == DelayWatchConditionType.IMAGE && r.imageName.isNotBlank()) {
+                add(r.imageName.trim())
+            }
+        }
     }
     for (a in allActionsSequence()) {
         when (a) {
@@ -424,5 +496,50 @@ fun Macro.pruneOrphanActionCalibrations(): Macro {
     val cleaned = actionCalibrations.filterKeys { it in validById }
     return if (cleaned.size == actionCalibrations.size) this else copy(actionCalibrations = cleaned)
 }
+
+/** Updates or removes the [DelayWatchConfig] entry for [actionId]. */
+fun Macro.withDelayWatcher(actionId: String, config: DelayWatchConfig?): Macro {
+    val updated = delayWatchers.toMutableMap()
+    if (config == null || (!config.enabled && config.rules.isEmpty())) {
+        updated.remove(actionId)
+    } else {
+        updated[actionId] = config.copy(
+            checkIntervalMs = config.checkIntervalMs.coerceIn(150L, 5000L)
+        )
+    }
+    return copy(delayWatchers = updated)
+}
+
+/** Updates a single [DelayWatchRule] belonging to [actionId] inside [Macro.delayWatchers]. */
+fun Macro.updateDelayWatchRule(
+    actionId: String,
+    ruleId: String,
+    transform: (DelayWatchRule) -> DelayWatchRule
+): Macro {
+    val cfg = delayWatchers[actionId] ?: return this
+    var changed = false
+    val nextRules = cfg.rules.map { r ->
+        if (r.id == ruleId) {
+            changed = true
+            transform(r)
+        } else r
+    }
+    if (!changed) return this
+    return withDelayWatcher(actionId, cfg.copy(rules = nextRules))
+}
+
+/** Removes any stale [delayWatchers] entries whose owner action IDs no longer exist in this macro. */
+fun Macro.pruneOrphanDelayWatchers(): Macro {
+    if (delayWatchers.isEmpty()) return this
+    val ownerIds = buildSet {
+        actions.walk().forEach { add(it.id) }
+        branches.forEach { b -> b.actions.walk().forEach { add(it.id) } }
+        stuckActions.walk().forEach { add(it.id) }
+        accountSwitch.switchActions.walk().forEach { add(it.id) }
+    }
+    val cleaned = delayWatchers.filterKeys { it in ownerIds }
+    return if (cleaned.size == delayWatchers.size) this else copy(delayWatchers = cleaned)
+}
+
 
 

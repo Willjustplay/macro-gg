@@ -43,6 +43,7 @@ import com.example.data.moveAnyAction
 import com.example.data.removeAnyAction
 import com.example.data.updateAnyAction
 import com.example.data.updateBranchActions
+import com.example.data.updateDelayWatchRule
 import com.example.data.walk
 import com.example.vision.Frame
 import com.example.vision.MatchResult
@@ -615,6 +616,20 @@ object AutomationCoordinator {
 
     fun bindImageToAction(actionId: String, imageName: String, appendExtraFrame: Boolean = false) {
         _activeMode.value = AutomationMode.MACRO
+        val delayWatchTarget = com.example.data.DelayWatchSupport.parseRuleTargetId(actionId)
+        if (delayWatchTarget != null) {
+            val (ownerActionId, ruleId) = delayWatchTarget
+            updateActiveMacro(persist = true) { macro ->
+                macro.updateDelayWatchRule(ownerActionId, ruleId) { rule ->
+                    rule.copy(
+                        conditionType = com.example.data.DelayWatchConditionType.IMAGE,
+                        imageName = imageName
+                    )
+                }
+            }
+            ExecutionLogBus.image("Gambar '$imageName' dipasang ke Pantau Selama Jeda.")
+            return
+        }
         updateActiveMacro(persist = true) { macro ->
             macro.updateAnyAction(actionId) { a ->
                 when (a) {
@@ -661,6 +676,20 @@ object AutomationCoordinator {
     fun bindRegionToAction(actionId: String, region: Region, screenW: Int = 0, screenH: Int = 0) {
         val (sw, sh) = resolveScreenSize(screenW, screenH)
         _activeMode.value = AutomationMode.MACRO
+        val delayWatchTarget = com.example.data.DelayWatchSupport.parseRuleTargetId(actionId)
+        if (delayWatchTarget != null) {
+            val (ownerActionId, ruleId) = delayWatchTarget
+            updateActiveMacro(persist = true) { macro ->
+                val base = ResolutionScaler.ensureAuthoringResolution(macro, sw, sh)
+                val t = ResolutionScaler.forMacro(base, sw, sh, deviceCalibration())
+                val storedRegion = t.unscaleRegion(region)
+                base.updateDelayWatchRule(ownerActionId, ruleId) { rule ->
+                    rule.copy(region = storedRegion)
+                }
+            }
+            ExecutionLogBus.info("Area Pantau Selama Jeda (${region.left},${region.top})–(${region.right},${region.bottom}) disimpan.")
+            return
+        }
         updateActiveMacro(persist = true) { macro ->
             val base = ResolutionScaler.ensureAuthoringResolution(macro, sw, sh)
             val t = ResolutionScaler.forMacro(base, sw, sh, deviceCalibration())

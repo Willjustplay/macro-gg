@@ -117,6 +117,8 @@ import com.example.data.RunMacroAction
 import com.example.data.SelectAccountAction
 import com.example.data.StopAction
 import com.example.data.SwipeAction
+import com.example.data.DelayWatchConfig
+import com.example.data.DelayWatchSupport
 import com.example.data.SwitchAccountAction
 import com.example.data.TextAction
 import com.example.data.TextCompareMode
@@ -129,6 +131,7 @@ import com.example.data.findAction
 import com.example.data.kind
 import com.example.data.newId
 import com.example.data.summary
+import com.example.data.withConfiguredDelayMs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
@@ -160,6 +163,13 @@ fun ActionEditorSheet(
     onSaveWithRemote: ((Action, com.example.data.ActionRemoteControl?) -> Unit)? = null,
     actionCalibration: ActionCalibrationSpec? = null,
     onSaveFull: ((Action, com.example.data.ActionRemoteControl?, ActionCalibrationSpec?) -> Unit)? = null,
+    delayWatchConfig: DelayWatchConfig? = null,
+    knownVariableNames: List<String> = emptyList(),
+    onLaunchCropForDelayWatchRule: ((updatedDraft: Action, updatedDelayWatch: DelayWatchConfig, ruleId: String) -> Unit)? = null,
+    onPickRegionForDelayWatchRule: ((updatedDraft: Action, updatedDelayWatch: DelayWatchConfig, ruleId: String) -> Unit)? = null,
+    onPickChildTargetInDelayWatch: ((updatedDraft: Action, updatedDelayWatch: DelayWatchConfig, childActionId: String) -> Unit)? = null,
+    onEditChildActionInDelayWatch: ((updatedDraft: Action, updatedDelayWatch: DelayWatchConfig, childAction: Action) -> Unit)? = null,
+    onSaveAll: ((Action, com.example.data.ActionRemoteControl?, ActionCalibrationSpec?, DelayWatchConfig?) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -173,6 +183,9 @@ fun ActionEditorSheet(
                 ?: ActionCalibrationSupport.defaultSpecFor(action)
                 ?: ActionCalibrationSpec(stableKey = action.id)
         )
+    }
+    var delayWatchDraft by remember(action.id, delayWatchConfig) {
+        mutableStateOf(delayWatchConfig ?: DelayWatchConfig())
     }
     var recropAsset by remember { mutableStateOf<ImageAsset?>(null) }
 
@@ -304,6 +317,15 @@ fun ActionEditorSheet(
                         }
                         NumberField("Acak tambahan (ms)", a.randomMs.toString(), Modifier.weight(1f)) {
                             draft = a.copy(randomMs = (it.toLongOrNull() ?: a.randomMs).coerceAtLeast(0L))
+                        }
+                    }
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(1_000L to "1d", 5_000L to "5d", 10_000L to "10d", 30_000L to "30d", 60_000L to "60d").forEach { (ms, lbl) ->
+                            FilterChip(
+                                selected = a.durationMs == ms,
+                                onClick = { draft = a.copy(durationMs = ms) },
+                                label = { Text(lbl, style = MaterialTheme.typography.labelSmall) }
+                            )
                         }
                     }
                 }
@@ -1647,6 +1669,37 @@ fun ActionEditorSheet(
                 }
             }
 
+            if (DelayWatchSupport.supportsDelayWatch(draft)) {
+                DelayWatchEditorCard(
+                    action = draft,
+                    config = delayWatchDraft,
+                    branches = branches,
+                    images = images,
+                    imageFolders = imageFolders,
+                    knownVariableNames = knownVariableNames,
+                    screenW = screenW,
+                    screenH = screenH,
+                    onUpdateConfig = { delayWatchDraft = it },
+                    onQuickSetDelayMs = { ms -> draft = draft.withConfiguredDelayMs(ms) },
+                    onLaunchCropForRule = { updatedCfg, ruleId ->
+                        delayWatchDraft = updatedCfg
+                        onLaunchCropForDelayWatchRule?.invoke(draft, updatedCfg, ruleId)
+                    },
+                    onPickRegionForRule = { updatedCfg, ruleId ->
+                        delayWatchDraft = updatedCfg
+                        onPickRegionForDelayWatchRule?.invoke(draft, updatedCfg, ruleId)
+                    },
+                    onPickChildTargetOnScreen = { updatedCfg, childActionId ->
+                        delayWatchDraft = updatedCfg
+                        onPickChildTargetInDelayWatch?.invoke(draft, updatedCfg, childActionId)
+                    },
+                    onEditChildAction = { updatedCfg, childAction ->
+                        delayWatchDraft = updatedCfg
+                        onEditChildActionInDelayWatch?.invoke(draft, updatedCfg, childAction)
+                    }
+                )
+            }
+
             val calKind = ActionCalibrationSupport.kindFor(draft)
             if (calKind != null) {
                 ActionCalibrationEditorCard(
@@ -1696,7 +1749,17 @@ fun ActionEditorSheet(
                                 )
                             }
                         }
+                        val cleanedDelayWatch = if (!DelayWatchSupport.supportsDelayWatch(draft)) {
+                            null
+                        } else if (!delayWatchDraft.enabled && delayWatchDraft.rules.isEmpty()) {
+                            null
+                        } else {
+                            delayWatchDraft.copy(
+                                checkIntervalMs = delayWatchDraft.checkIntervalMs.coerceIn(150L, 5000L)
+                            )
+                        }
                         when {
+                            onSaveAll != null -> onSaveAll(draft, cleanedRemote, cleanedCal, cleanedDelayWatch)
                             onSaveFull != null -> onSaveFull(draft, cleanedRemote, cleanedCal)
                             onSaveWithRemote != null -> onSaveWithRemote(draft, cleanedRemote)
                             else -> onSave(draft)

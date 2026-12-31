@@ -88,12 +88,19 @@ import com.example.data.isSwitchAccountAction
 import com.example.data.kind
 import com.example.data.moveActionToBranch
 import com.example.data.newId
+import com.example.data.DelayWatchAfterMatch
+import com.example.data.DelayWatchConditionType
+import com.example.data.DelayWatchConfig
+import com.example.data.DelayWatchRule
+import com.example.data.DelayWatchSupport
 import com.example.data.pruneOrphanActionCalibrations
+import com.example.data.pruneOrphanDelayWatchers
 import com.example.data.slots
 import com.example.data.summary
 import com.example.data.updateAnyAction
 import com.example.data.withActionCalibration
 import com.example.data.withActionRemoteControl
+import com.example.data.withDelayWatcher
 import com.example.vision.TextConditionEvaluator
 import kotlin.math.roundToInt
 
@@ -3048,6 +3055,162 @@ class OverlayMacroSettingsView(
             calBoxView?.visibility = if (supported) View.VISIBLE else View.GONE
         }
 
+        val supportsDelayWatch = DelayWatchSupport.supportsDelayWatch(action)
+        var delayWatchState = macro.delayWatchers[action.id] ?: DelayWatchConfig()
+        var delayWatchEnableCheck: CheckBox? = null
+        var delayWatchIntervalField: EditText? = null
+        if (supportsDelayWatch) {
+            val dwBox = LinearLayout(context).apply {
+                orientation = VERTICAL
+                setPadding(dp(8), dp(6), dp(8), dp(6))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#1E1B4B"))
+                    cornerRadius = dp(8).toFloat()
+                    setStroke(dp(1), Color.parseColor("#7C3AED"))
+                }
+                layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(2)
+                    bottomMargin = dp(6)
+                }
+            }
+            val dwDetailCol = LinearLayout(context).apply {
+                orientation = VERTICAL
+                visibility = if (delayWatchState.enabled) View.VISIBLE else View.GONE
+            }
+            val dwRulesCol = LinearLayout(context).apply { orientation = VERTICAL }
+
+            fun persistOverlayDelayWatch(next: DelayWatchConfig) {
+                delayWatchState = next
+                val updated = macro.withDelayWatcher(action.id, next)
+                macro = updated
+                onUpdateMacro(updated)
+            }
+
+            fun rebuildDwRules() {
+                dwRulesCol.removeAllViews()
+                if (delayWatchState.rules.isEmpty()) {
+                    dwRulesCol.addView(TextView(context).apply {
+                        text = "Belum ada kondisi pantau. Ketuk '+ Gambar' atau '+ Variabel' di bawah."
+                        setTextColor(Color.parseColor("#CBD5E1"))
+                        textSize = 10f
+                        setPadding(0, dp(2), 0, dp(4))
+                    })
+                } else {
+                    delayWatchState.rules.forEachIndexed { rIdx, rule ->
+                        val row = LinearLayout(context).apply {
+                            orientation = VERTICAL
+                            setPadding(dp(6), dp(5), dp(6), dp(5))
+                            background = GradientDrawable().apply {
+                                setColor(Color.parseColor("#0F172A"))
+                                cornerRadius = dp(6).toFloat()
+                            }
+                            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                                bottomMargin = dp(4)
+                            }
+                        }
+                        row.addView(TextView(context).apply {
+                            text = "#${rIdx + 1} ${rule.conditionSummary()} → ${rule.afterMatch.shortLabel}"
+                            setTextColor(if (rule.enabled) Color.WHITE else Color.parseColor("#94A3B8"))
+                            textSize = 10.5f
+                        })
+                        val btnBar = LinearLayout(context).apply {
+                            orientation = HORIZONTAL
+                            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { topMargin = dp(4) }
+                        }
+                        if (rule.conditionType == DelayWatchConditionType.IMAGE) {
+                            btnBar.addView(makeBtn("✂ Crop", "#0891B2", marginEndDp = 4) {
+                                persistOverlayDelayWatch(delayWatchState)
+                                onCropForImageAction(DelayWatchSupport.encodeRuleTargetId(action.id, rule.id))
+                            }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) })
+                        }
+                        if (rule.conditionType == DelayWatchConditionType.IMAGE || rule.readOcrBeforeCheck) {
+                            btnBar.addView(makeBtn("📐 Area", "#0F766E", marginEndDp = 4) {
+                                persistOverlayDelayWatch(delayWatchState)
+                                onPickRegionOnScreen(DelayWatchSupport.encodeRuleTargetId(action.id, rule.id))
+                            }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) })
+                        }
+                        btnBar.addView(makeBtn(if (rule.afterMatch == DelayWatchAfterMatch.END_DELAY_CONTINUE) "⏭ Akhiri" else "⏳ Lanjut", "#4F46E5", marginEndDp = 4) {
+                            val toggledAfter = if (rule.afterMatch == DelayWatchAfterMatch.END_DELAY_CONTINUE) {
+                                DelayWatchAfterMatch.CONTINUE_REMAINING_DELAY
+                            } else {
+                                DelayWatchAfterMatch.END_DELAY_CONTINUE
+                            }
+                            delayWatchState = delayWatchState.copy(
+                                rules = delayWatchState.rules.map { if (it.id == rule.id) it.copy(afterMatch = toggledAfter) else it }
+                            )
+                            rebuildDwRules()
+                        }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) })
+                        btnBar.addView(makeBtn("✕", "#991B1B", marginEndDp = 0) {
+                            delayWatchState = delayWatchState.copy(rules = delayWatchState.rules.filter { it.id != rule.id })
+                            rebuildDwRules()
+                        }, LayoutParams(dp(36), LayoutParams.WRAP_CONTENT))
+                        row.addView(btnBar)
+                        dwRulesCol.addView(row)
+                    }
+                }
+            }
+
+            val dwCb = CheckBox(context).apply {
+                text = "⏱️ Pantau Selama Jeda (Gambar / Variabel)"
+                isChecked = delayWatchState.enabled
+                setTextColor(Color.parseColor("#C4B5FD"))
+                textSize = 11.2f
+                setOnCheckedChangeListener { _, checked ->
+                    if (checked && delayWatchState.rules.isEmpty()) {
+                        val firstImg = store.images.value.firstOrNull()?.name.orEmpty()
+                        delayWatchState = delayWatchState.copy(
+                            enabled = true,
+                            rules = listOf(DelayWatchRule(conditionType = DelayWatchConditionType.IMAGE, imageName = firstImg))
+                        )
+                    } else {
+                        delayWatchState = delayWatchState.copy(enabled = checked)
+                    }
+                    dwDetailCol.visibility = if (checked) View.VISIBLE else View.GONE
+                    rebuildDwRules()
+                }
+            }
+            val intEt = addNumberRow(dwDetailCol, "Interval cek (ms)", delayWatchState.checkIntervalMs.toString())
+            dwDetailCol.addView(dwRulesCol)
+            val addRow = LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { topMargin = dp(2) }
+            }
+            addRow.addView(makeBtn("+ 🖼️ Gambar", "#0284C7", marginEndDp = 4) {
+                val firstImg = store.images.value.firstOrNull()?.name.orEmpty()
+                delayWatchState = delayWatchState.copy(
+                    enabled = true,
+                    rules = delayWatchState.rules + DelayWatchRule(conditionType = DelayWatchConditionType.IMAGE, imageName = firstImg)
+                )
+                rebuildDwRules()
+            }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) })
+            addRow.addView(makeBtn("+ 🔢 Variabel", "#D97706", marginEndDp = 0) {
+                val defaultVar = DelayWatchSupport.knownVariableNames(macro).firstOrNull() ?: "hitung"
+                delayWatchState = delayWatchState.copy(
+                    enabled = true,
+                    rules = delayWatchState.rules + DelayWatchRule(
+                        conditionType = DelayWatchConditionType.VARIABLE,
+                        variableName = defaultVar,
+                        targetValue = 1.0,
+                        maxTriggers = 1
+                    )
+                )
+                rebuildDwRules()
+            }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+            dwDetailCol.addView(addRow)
+            dwDetailCol.addView(TextView(context).apply {
+                text = "Tips: Edit aksi detail saat muncul (Klik/Swipe/Cabang/OCR) di Editor Macro utama."
+                setTextColor(Color.parseColor("#94A3B8"))
+                textSize = 9.5f
+                setPadding(0, dp(4), 0, 0)
+            })
+            rebuildDwRules()
+            dwBox.addView(dwCb)
+            dwBox.addView(dwDetailCol)
+            bodyContainer.addView(dwBox)
+            delayWatchEnableCheck = dwCb
+            delayWatchIntervalField = intEt
+        }
+
         fun saveEdited(transform: (Action) -> Action) {
             val pct = (chanceF.text.toString().toIntOrNull() ?: action.chancePercent).coerceIn(0, 100)
             val intercept = testDraftIntercept
@@ -3095,9 +3258,19 @@ class OverlayMacroSettingsView(
                     allowAdjustRegion = allowReg
                 )
             } else null
+            val nextDelayWatch = if (!supportsDelayWatch) {
+                null
+            } else {
+                val dwEnabled = delayWatchEnableCheck?.isChecked == true
+                val dwIntv = (delayWatchIntervalField?.text?.toString()?.toLongOrNull() ?: delayWatchState.checkIntervalMs).coerceIn(150L, 5000L)
+                if (!dwEnabled && delayWatchState.rules.isEmpty()) null
+                else delayWatchState.copy(enabled = dwEnabled, checkIntervalMs = dwIntv)
+            }
             val updatedMacro = withAction
                 .withActionCalibration(savedAction, nextCalSpec)
+                .withDelayWatcher(savedAction.id, nextDelayWatch)
                 .pruneOrphanActionCalibrations()
+                .pruneOrphanDelayWatchers()
             macro = updatedMacro
             onUpdateMacro(updatedMacro)
             editingActionId = null

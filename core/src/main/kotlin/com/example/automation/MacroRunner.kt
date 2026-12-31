@@ -29,6 +29,11 @@ import com.example.data.BranchRouterAction
 import com.example.data.CheckVariableAction
 import com.example.data.ClickAction
 import com.example.data.ColorAction
+import com.example.data.DelayWatchAfterMatch
+import com.example.data.DelayWatchConditionType
+import com.example.data.DelayWatchConfig
+import com.example.data.DelayWatchRule
+import com.example.data.DelayWatchSupport
 import com.example.data.DeviceScreenCalibration
 import com.example.data.ExitAppAction
 import com.example.data.ExitAppMode
@@ -254,6 +259,7 @@ class MacroRunner(
     private var lastProgressMs: Long = 0L
     private var rootWatchdogMacro: Macro? = null
     private var inStuckRecovery: Boolean = false
+    private var inDelayWatchExecution: Boolean = false
     private var pendingSwitchMacro: Macro? = null
     private var pendingJump: PendingJump? = null
     private var pendingSwitchBranchId: String? = null
@@ -330,6 +336,7 @@ class MacroRunner(
         val startedAt = runtime.nowMs()
         rootWatchdogMacro = null // Never trigger stuck watchdog during a quick single-action test
         inStuckRecovery = false
+        inDelayWatchExecution = false
         inAccountSwitchFlow = false
         lastAccountSelectFailed = false
         pendingJump = null
@@ -711,6 +718,7 @@ class MacroRunner(
         while (!runtime.isStopped()) {
             rootWatchdogMacro = currentMacro
             inStuckRecovery = false
+            inDelayWatchExecution = false
             inAccountSwitchFlow = false
             lastAccountSelectFailed = false
             currentAccount = null
@@ -1046,6 +1054,420 @@ class MacroRunner(
             runtime.sleep(step)
             remaining -= step
         }
+        return if (runtime.isStopped()) FlowControl.STOP_MACRO else FlowControl.NEXT
+    }
+
+    /**
+     * Waits for [totalMs] while actively monitoring [Macro.delayWatchers] configured on [ownerAction]
+     * (works for both [WaitAction.durationMs] and any action's post-execution [Action.delayAfterMs]).
+     * Falls back with zero overhead to [sleepWatchingStuck] when no active watch rules exist.
+     */
+    private suspend fun sleepWatchingDelay(
+        ownerAction: Action,
+        totalMs: Long,
+        macro: Macro,
+        startedAt: Long,
+        maxDurationMs: Long,
+        depth: Int
+    ): FlowControl {
+        val watchCfg = macro.delayWatchers[ownerAction.id]
+        val activeRules = watchCfg?.activeRules().orEmpty()
+        if (watchCfg == null || activeRules.isEmpty() || inDelayWatchExecution || singleActionDryRun) {
+            return sleepWatchingStuck(totalMs, macro, startedAt, maxDurationMs, depth)
+        }
+
+        val loadedTemplates = HashMap<String, PreparedTemplate>()
+        for (rule in activeRules) {
+            if (rule.conditionType == DelayWatchConditionType.IMAGE && rule.imageName.isNotBlank()) {
+                if (rule.imageName !in loadedTemplates) {
+                    runtime.loadTemplate(rule.imageName)?.let { loadedTemplates[rule.imageName] = it }
+                }
+            }
+        }
+
+        val pollIntervalMs = watchCfg.checkIntervalMs.coerceIn(150L, 5000L)
+        var remainingMs = totalMs.coerceAtLeast(0L)
+        val triggerCounts = IntArray(activeRules.size)
+        val lastTriggerAtMs = LongArray(activeRules.size) { Long.MIN_VALUE }
+
+        runtime.log(
+            LogLevel.INFO,
+            "⏱️ Pantau Jeda ${DelayWatchSupport.formatDurationShort(remainingMs)} (${activeRules.size} kondisi aktif, interval ${pollIntervalMs}ms)..."
+        )
+
+        while (remainingMs > 0L && !runtime.isStopped()) {
+            runtime.waitIfPaused()
+            if (runtime.isStopped()) return FlowControl.STOP_MACRO
+            val tickStartMs = runtime.nowMs()
+            if (tickStartMs - startedAt >= maxDurationMs) return FlowControl.STOP_MACRO
+            checkStuckRecovery(macro, startedAt, maxDurationMs, depth)?.let { return it }
+
+            val eligibleIndices = ArrayList<Int>(activeRules.size)
+            for (i in activeRules.indices) {
+                val r = activeRules[i]
+                val withinLimit = r.maxTriggers <= 0 || triggerCounts[i] < r.maxTriggers
+                val coolOk = lastTriggerAtMs[i] == Long.MIN_VALUE ||
+                    r.cooldownMs <= 0L ||
+                    (tickStartMs - lastTriggerAtMs[i]) >= r.cooldownMs
+                if (withinLimit && coolOk) {
+                    eligibleIndices += i
+                }
+            }
+
+            if (eligibleIndices.isEmpty()) {
+                val step = minOf(remainingMs, pollIntervalMs.coerceAtMost(500L))
+                runtime.sleep(step)
+                remainingMs = (remainingMs - step).coerceAtLeast(0L)
+                continue
+            }
+
+            val needFrame = eligibleIndices.any { activeRules[it].conditionType == DelayWatchConditionType.IMAGE }
+            val frame = if (needFrame) runtime.captureFrame() else null
+            val liveW = runtime.screenWidth.coerceAtLeast(4)
+            val liveH = runtime.screenHeight.coerceAtLeast(4)
+            val liveTransform = scaledTransform(macro, liveW, liveH)
+            val frameTransform = if (frame != null) {
+                scaledTransform(macro, frame.width, frame.height)
+            } else {
+                liveTransform
+            }
+            val globalGuard = activeBannedGuardMacro(macro)
+            val globalBlockAll = globalGuard != null &&
+                globalGuard.bannedMode == BannedImageMode.BLOCK_IF_PRESENT &&
+                frame != null &&
+                detectFirstGlobalBannedPresence(globalGuard, frame) != null
+            var lazyFullBannedZones: List<BannedZone>? = null
+            fun getFullBannedZones(f: Frame): List<BannedZone> {
+                lazyFullBannedZones?.let { return it }
+                val z = if (globalGuard != null) detectGlobalBannedZones(globalGuard, f) else emptyList()
+                lazyFullBannedZones = z
+                return z
+            }
+
+            var matchedIdx = -1
+            var matchedPoint: Pair<Int, Int>? = null
+            var matchedLiveHit: MatchResult? = null
+            var matchedDesc = ""
+            var verifiedSafeForClick = false
+
+            for (i in eligibleIndices) {
+                if (runtime.isStopped()) return FlowControl.STOP_MACRO
+                val rule = activeRules[i]
+                val rLabel = rule.displayLabel(i + 1)
+                when (rule.conditionType) {
+                    DelayWatchConditionType.IMAGE -> {
+                        val tpl = loadedTemplates[rule.imageName] ?: continue
+                        val f = frame ?: continue
+                        if (globalBlockAll && rule.clickOnFound) continue
+                        val ruleMatchMode = rule.matchMode.toVisionMode()
+                        val scaledRegion = rule.region?.let { frameTransform.scaleRegion(it) }
+                        val avoidBanned = globalGuard != null && globalGuard.bannedMode == BannedImageMode.AVOID_MATCH_AREA
+                        var hit: MatchResult? = null
+                        for ((sx, sy) in frameTransform.templateScaleCandidates()) {
+                            val cand = tpl.scaled(sx, sy)
+                            if (cand.width > f.width || cand.height > f.height) continue
+                            val firstHit = if (scaledRegion != null &&
+                                scaledRegion.width >= cand.width &&
+                                scaledRegion.height >= cand.height
+                            ) {
+                                TemplateMatcher.findWithStats(
+                                    f, cand, rule.threshold.toDouble(),
+                                    scaledRegion.left, scaledRegion.top, scaledRegion.right, scaledRegion.bottom,
+                                    matchMode = ruleMatchMode
+                                ).match
+                            } else {
+                                TemplateMatcher.findWithStats(
+                                    f, cand, rule.threshold.toDouble(),
+                                    matchMode = ruleMatchMode
+                                ).match
+                            }
+                            if (firstHit != null) {
+                                if (!avoidBanned) {
+                                    hit = firstHit
+                                    break
+                                }
+                                val localBan = detectGlobalBannedHitNearArea(
+                                    globalGuard, f,
+                                    firstHit.x, firstHit.y,
+                                    firstHit.x + firstHit.width, firstHit.y + firstHit.height
+                                )
+                                if (localBan == null) {
+                                    hit = firstHit
+                                    verifiedSafeForClick = true
+                                    break
+                                }
+                                val zones = getFullBannedZones(f)
+                                val allHits = if (scaledRegion != null &&
+                                    scaledRegion.width >= cand.width &&
+                                    scaledRegion.height >= cand.height
+                                ) {
+                                    TemplateMatcher.findAll(
+                                        f, cand, rule.threshold.toDouble(), maxResults = 24,
+                                        regionLeft = scaledRegion.left, regionTop = scaledRegion.top,
+                                        regionRight = scaledRegion.right, regionBottom = scaledRegion.bottom,
+                                        matchMode = ruleMatchMode
+                                    )
+                                } else {
+                                    TemplateMatcher.findAll(
+                                        f, cand, rule.threshold.toDouble(), maxResults = 24,
+                                        matchMode = ruleMatchMode
+                                    )
+                                }
+                                val safeHit = allHits.firstOrNull { m ->
+                                    findMatchOrClickBannedZone(m, m.centerX, m.centerY, zones) == null &&
+                                        isMatchOrClickBannedByGlobalColors(globalGuard, f, m, m.centerX, m.centerY) == null
+                                }
+                                if (safeHit != null) {
+                                    hit = safeHit
+                                    verifiedSafeForClick = true
+                                    break
+                                }
+                            }
+                        }
+                        if (hit == null && macro.autoScaleResolution) {
+                            val rL = scaledRegion?.left ?: 0
+                            val rT = scaledRegion?.top ?: 0
+                            val rR = scaledRegion?.right ?: f.width
+                            val rB = scaledRegion?.bottom ?: f.height
+                            val ms = TemplateMatcher.findMultiScale(
+                                f, tpl, rule.threshold.toDouble(), rL, rT, rR, rB,
+                                matchMode = ruleMatchMode
+                            )
+                            val msHit = ms.match
+                            if (msHit != null) {
+                                if (!avoidBanned) {
+                                    hit = msHit
+                                } else if (detectGlobalBannedHitNearArea(
+                                        globalGuard, f, msHit.x, msHit.y, msHit.x + msHit.width, msHit.y + msHit.height
+                                    ) == null
+                                ) {
+                                    hit = msHit
+                                    verifiedSafeForClick = true
+                                } else {
+                                    val zones = getFullBannedZones(f)
+                                    val scaledCand = tpl.scaled(ms.bestScale, ms.bestScale)
+                                    if (scaledCand.width <= (rR - rL) && scaledCand.height <= (rB - rT)) {
+                                        val safe = TemplateMatcher.findAll(
+                                            f, scaledCand, rule.threshold.toDouble(), maxResults = 24,
+                                            regionLeft = rL, regionTop = rT, regionRight = rR, regionBottom = rB,
+                                            matchMode = ruleMatchMode
+                                        ).firstOrNull { m ->
+                                            findMatchOrClickBannedZone(m, m.centerX, m.centerY, zones) == null &&
+                                                isMatchOrClickBannedByGlobalColors(globalGuard, f, m, m.centerX, m.centerY) == null
+                                        }
+                                        if (safe != null) {
+                                            hit = safe
+                                            verifiedSafeForClick = true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (hit != null) {
+                            matchedIdx = i
+                            matchedLiveHit = mapFrameMatchToLive(hit, f.width, f.height, liveW, liveH)
+                            matchedPoint = mapFramePointToLive(hit.centerX, hit.centerY, f.width, f.height, liveW, liveH)
+                            matchedDesc = "$rLabel (gambar '${rule.imageName.substringAfterLast('/')}' ${(hit.score * 100).toInt()}%)"
+                            break
+                        }
+                    }
+
+                    DelayWatchConditionType.VARIABLE -> {
+                        val key = normalizeVarName(rule.variableName)
+                        if (key.isBlank()) continue
+                        if (rule.readOcrBeforeCheck) {
+                            val scaledRegion = rule.region?.let { liveTransform.scaleRegion(it) }
+                            var parsedNum: Double? = null
+                            var ocrBlocks = runtime.recognizeText(scaledRegion, enhanced = false, numericHint = true)
+                                .filter { TextConditionEvaluator.isReliableNumericBlock(it) }
+                            val fastNums = TextConditionEvaluator.mergeSameLineBlocks(ocrBlocks)
+                                .flatMap { TextConditionEvaluator.extractNumbers(it.text) }
+                                .ifEmpty { ocrBlocks.flatMap { TextConditionEvaluator.extractNumbers(it.text) } }
+                            if (fastNums.isNotEmpty()) {
+                                parsedNum = fastNums.first()
+                            } else {
+                                val enhBlocks = runtime.recognizeText(scaledRegion, enhanced = true, numericHint = true)
+                                    .filter { TextConditionEvaluator.isReliableNumericBlock(it) }
+                                if (enhBlocks.isNotEmpty()) ocrBlocks = enhBlocks
+                                val enhNums = TextConditionEvaluator.mergeSameLineBlocks(enhBlocks)
+                                    .flatMap { TextConditionEvaluator.extractNumbers(it.text) }
+                                    .ifEmpty { enhBlocks.flatMap { TextConditionEvaluator.extractNumbers(it.text) } }
+                                if (enhNums.isNotEmpty()) {
+                                    parsedNum = enhNums.first()
+                                }
+                            }
+                            if (runtime.isVisualDebugEnabled()) {
+                                runtime.onVisualDebug(
+                                    VisualDebugEvent.OcrCheck(
+                                        label = "Jeda:$key",
+                                        matched = parsedNum != null,
+                                        readPreview = parsedNum?.let { formatPlainNumber(it) } ?: "(kosong)",
+                                        region = scaledRegion,
+                                        blocks = ocrBlocks
+                                    )
+                                )
+                            }
+                            if (parsedNum == null) continue
+                            writeVariable(key, rule.variableScope, parsedNum)
+                        }
+                        val actual = readVariable(key, rule.variableScope)
+                        val rhsKey = normalizeVarName(rule.compareToVariable)
+                        val expected = if (rhsKey.isNotBlank()) readVariable(rhsKey, rule.variableScope) else rule.targetValue
+                        if (rule.variableOp.evaluate(actual, expected)) {
+                            val rhsText = if (rhsKey.isNotBlank()) "$rhsKey (${formatPlainNumber(expected)})" else formatPlainNumber(expected)
+                            matchedIdx = i
+                            matchedDesc = "$rLabel ($key=${formatPlainNumber(actual)} ${rule.variableOp.symbol} $rhsText)"
+                            break
+                        }
+                    }
+                }
+            }
+
+            if (matchedIdx >= 0) {
+                val rule = activeRules[matchedIdx]
+                val rLabel = rule.displayLabel(matchedIdx + 1)
+                triggerCounts[matchedIdx]++
+                lastTriggerAtMs[matchedIdx] = runtime.nowMs()
+                runtime.log(
+                    LogLevel.INFO,
+                    "⏱️ [Pantau Jeda] '$matchedDesc' terpicu (sisa ${DelayWatchSupport.formatDurationShort(remainingMs)})!"
+                )
+                matchedLiveHit?.let { liveHit ->
+                    runtime.onMatchFound(liveHit, rLabel)
+                    if (runtime.isVisualDebugEnabled()) {
+                        runtime.onVisualDebug(
+                            VisualDebugEvent.ImageCheck(
+                                label = "Jeda: $rLabel",
+                                found = true,
+                                score = liveHit.score.toFloat(),
+                                threshold = rule.threshold,
+                                left = liveHit.x,
+                                top = liveHit.y,
+                                right = liveHit.x + liveHit.width,
+                                bottom = liveHit.y + liveHit.height,
+                                scanRegion = rule.region?.let { liveTransform.scaleRegion(it) }
+                            )
+                        )
+                    }
+                }
+                markProgress()
+
+                var reactionFlow = FlowControl.NEXT
+                inDelayWatchExecution = true
+                try {
+                    if (rule.conditionType == DelayWatchConditionType.IMAGE && rule.clickOnFound && matchedPoint != null) {
+                        val (ox, oy) = liveTransform.scaleDelta(rule.clickOffsetX, rule.clickOffsetY)
+                        val tx = (matchedPoint.first + ox).coerceIn(1, (liveW - 2).coerceAtLeast(1))
+                        val ty = (matchedPoint.second + oy).coerceIn(1, (liveH - 2).coerceAtLeast(1))
+                        if (guardedClick(
+                                macro = macro,
+                                x = tx,
+                                y = ty,
+                                durationMs = 50L,
+                                label = "Pantau Jeda: $rLabel",
+                                skipPreClickBannedCheck = verifiedSafeForClick,
+                                preCapturedFrame = frame
+                            )
+                        ) {
+                            runtime.onActionExecuted()
+                            markProgress()
+                        }
+                    }
+                    if (rule.onMatchActions.isNotEmpty() && !runtime.isStopped()) {
+                        reactionFlow = executeList(
+                            rule.onMatchActions,
+                            macro,
+                            startedAt,
+                            maxDurationMs,
+                            depth,
+                            isBranch = true
+                        )
+                    }
+                } finally {
+                    inDelayWatchExecution = false
+                }
+
+                if (runtime.isStopped()) return FlowControl.STOP_MACRO
+                if (reactionFlow != FlowControl.NEXT) return reactionFlow
+
+                when (rule.afterMatch) {
+                    DelayWatchAfterMatch.END_DELAY_CONTINUE -> {
+                        runtime.log(LogLevel.INFO, "⏱️ Jeda diakhiri lebih awal oleh '$rLabel' → lanjut aksi berikutnya.")
+                        return FlowControl.NEXT
+                    }
+                    DelayWatchAfterMatch.SWITCH_BRANCH -> {
+                        pendingSwitchBranchId = rule.targetBranchId.trim()
+                        return FlowControl.SWITCH_BRANCH
+                    }
+                    DelayWatchAfterMatch.RESTART_MACRO -> return FlowControl.RESTART_MACRO
+                    DelayWatchAfterMatch.STOP_MACRO -> return FlowControl.STOP_MACRO
+                    DelayWatchAfterMatch.RESET_DELAY -> {
+                        remainingMs = totalMs.coerceAtLeast(0L)
+                        runtime.log(
+                            LogLevel.INFO,
+                            "⏱️ Timer jeda direset kembali ke ${DelayWatchSupport.formatDurationShort(remainingMs)} oleh '$rLabel'."
+                        )
+                        val step = minOf(remainingMs, pollIntervalMs)
+                        if (step > 0L && !runtime.isStopped()) {
+                            runtime.sleep(step)
+                            remainingMs = (remainingMs - step).coerceAtLeast(0L)
+                        }
+                    }
+                    DelayWatchAfterMatch.CALL_BRANCH_RETURN -> {
+                        inDelayWatchExecution = true
+                        val brFlow = try {
+                            executeNamedBranchCall(rule.targetBranchId.trim(), macro, startedAt, maxDurationMs, depth)
+                        } finally {
+                            inDelayWatchExecution = false
+                        }
+                        if (brFlow != FlowControl.NEXT) return brFlow
+                        val elapsed = (runtime.nowMs() - tickStartMs).coerceAtLeast(0L)
+                        remainingMs = (remainingMs - elapsed).coerceAtLeast(0L)
+                        if (remainingMs > 0L && !runtime.isStopped()) {
+                            val pad = (pollIntervalMs - elapsed).coerceAtLeast(0L).coerceAtMost(remainingMs)
+                            if (pad > 0L) {
+                                runtime.sleep(pad)
+                                remainingMs = (remainingMs - pad).coerceAtLeast(0L)
+                            } else if (elapsed == 0L) {
+                                val step = minOf(remainingMs, pollIntervalMs)
+                                runtime.sleep(step)
+                                remainingMs = (remainingMs - step).coerceAtLeast(0L)
+                            }
+                        }
+                    }
+                    DelayWatchAfterMatch.CONTINUE_REMAINING_DELAY -> {
+                        val elapsed = (runtime.nowMs() - tickStartMs).coerceAtLeast(0L)
+                        remainingMs = (remainingMs - elapsed).coerceAtLeast(0L)
+                        if (remainingMs > 0L && !runtime.isStopped()) {
+                            val pad = (pollIntervalMs - elapsed).coerceAtLeast(0L).coerceAtMost(remainingMs)
+                            if (pad > 0L) {
+                                runtime.sleep(pad)
+                                remainingMs = (remainingMs - pad).coerceAtLeast(0L)
+                            } else if (elapsed == 0L) {
+                                val step = minOf(remainingMs, pollIntervalMs)
+                                runtime.sleep(step)
+                                remainingMs = (remainingMs - step).coerceAtLeast(0L)
+                            }
+                        }
+                    }
+                }
+            } else {
+                val scanElapsed = (runtime.nowMs() - tickStartMs).coerceAtLeast(0L)
+                remainingMs = (remainingMs - scanElapsed).coerceAtLeast(0L)
+                if (remainingMs > 0L && !runtime.isStopped()) {
+                    val sleepStep = (pollIntervalMs - scanElapsed).coerceAtLeast(0L).coerceAtMost(remainingMs)
+                    if (sleepStep > 0L) {
+                        runtime.sleep(sleepStep)
+                        remainingMs = (remainingMs - sleepStep).coerceAtLeast(0L)
+                    } else if (scanElapsed == 0L) {
+                        val step = minOf(remainingMs, pollIntervalMs)
+                        runtime.sleep(step)
+                        remainingMs = (remainingMs - step).coerceAtLeast(0L)
+                    }
+                }
+            }
+        }
+
         return if (runtime.isStopped()) FlowControl.STOP_MACRO else FlowControl.NEXT
     }
 
@@ -1519,8 +1941,37 @@ class MacroRunner(
 
             val totalDelay = humanizer.humanizeDelay(action.delayAfterMs, macro.randomDelayMs, macro.humanizer)
             if (totalDelay > 0 && !runtime.isStopped()) {
-                val delayFlow = sleepWatchingStuck(totalDelay, macro, startedAt, maxDurationMs, depth)
-                if (delayFlow != FlowControl.NEXT) return delayFlow
+                val delayFlow = if (action is WaitAction) {
+                    sleepWatchingStuck(totalDelay, macro, startedAt, maxDurationMs, depth)
+                } else {
+                    sleepWatchingDelay(action, totalDelay, macro, startedAt, maxDurationMs, depth)
+                }
+                if (delayFlow == FlowControl.JUMP) {
+                    val jump = pendingJump
+                    if (jump != null) {
+                        val resolved = when (jump.mode) {
+                            JumpMode.SKIP_AFTER_ACTION -> {
+                                val tIdx = actions.indexOfFirst { it.id == jump.targetActionId }
+                                if (tIdx >= 0) { pendingJump = null; tIdx + 1 } else if (isRootList) { pendingJump = null; idx + 1 } else null
+                            }
+                            JumpMode.JUMP_TO_ACTION -> {
+                                val tIdx = actions.indexOfFirst { it.id == jump.targetActionId }
+                                if (tIdx >= 0) { pendingJump = null; tIdx } else if (isRootList) { pendingJump = null; idx + 1 } else null
+                            }
+                            JumpMode.SKIP_FORWARD_STEPS -> {
+                                if (isBranch && !isRootList) null else { pendingJump = null; idx + 1 + jump.stepCount.coerceAtLeast(1) }
+                            }
+                            JumpMode.JUMP_BACKWARD_STEPS -> {
+                                if (isBranch && !isRootList) null else { pendingJump = null; (idx - jump.stepCount.coerceAtLeast(1)).coerceAtLeast(0) }
+                            }
+                        }
+                        if (resolved == null) return FlowControl.JUMP
+                        idx = resolved
+                        continue
+                    }
+                } else if (delayFlow != FlowControl.NEXT) {
+                    return delayFlow
+                }
             }
             idx++
         }
@@ -1597,7 +2048,7 @@ class MacroRunner(
                 val total = humanizer.humanizeDelay(action.durationMs, action.randomMs, macro.humanizer)
                 runtime.log(LogLevel.INFO, "Tunggu ${total}ms")
                 if (total > 0) {
-                    sleepWatchingStuck(total, macro, startedAt, maxDurationMs, depth)
+                    sleepWatchingDelay(action, total, macro, startedAt, maxDurationMs, depth)
                 } else {
                     FlowControl.NEXT
                 }
