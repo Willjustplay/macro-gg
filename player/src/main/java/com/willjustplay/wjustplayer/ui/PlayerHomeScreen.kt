@@ -137,6 +137,7 @@ fun PlayerHomeScreen(
     activeMacroId: String,
     nowMs: Long,
     screenCalibration: DeviceScreenCalibration = DeviceScreenCalibration(),
+    actionCalibrations: Map<String, com.example.data.ActionCalibrationOverride> = emptyMap(),
     resolveLogoPath: (String) -> String?,
     accountKeyFor: (Macro) -> String,
     onOpenAccessibility: () -> Unit,
@@ -154,7 +155,8 @@ fun PlayerHomeScreen(
     onDeleteMacroSet: (MacroSet, Boolean) -> Unit,
     onOpenStatsAndNotify: () -> Unit = {},
     onOpenAfkAndSchedule: () -> Unit = {},
-    onOpenCalibration: () -> Unit = {}
+    onOpenCalibration: () -> Unit = {},
+    onOpenActionCalibration: (Macro) -> Unit = {}
 ) {
     var expandedSetIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var confirmDeleteMacro by remember { mutableStateOf<Macro?>(null) }
@@ -273,7 +275,8 @@ fun PlayerHomeScreen(
 
                 Spacer(Modifier.width(6.dp))
 
-                val calActive = screenCalibration.hasActiveAdjustment
+                val calActive = screenCalibration.hasActiveAdjustment ||
+                    actionCalibrations.values.any { it.enabled && it.hasAnyOverride() }
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = Color(0xFF22D3EE).copy(alpha = if (calActive) 0.28f else 0.14f),
@@ -542,7 +545,9 @@ fun PlayerHomeScreen(
                 PlayerMacroSetCard(
                     set = set,
                     members = members,
+                    allMacros = macros,
                     accountsByKey = accountsByKey,
+                    actionCalibrations = actionCalibrations,
                     accountKeyFor = accountKeyFor,
                     expanded = expanded,
                     activeMacroId = activeMacroId,
@@ -553,6 +558,7 @@ fun PlayerHomeScreen(
                     },
                     onPlayMacro = onPlayMacro,
                     onManageAccounts = onManageAccounts,
+                    onOpenActionCalibration = onOpenActionCalibration,
                     onTogglePassive = onTogglePassive,
                     onRequestDeleteSet = { confirmDeleteSet = set }
                 )
@@ -572,15 +578,25 @@ fun PlayerHomeScreen(
             items(standaloneMacros, key = { "macro_${it.id}" }) { macro ->
                 val localAccCount = (accountsByKey[accountKeyFor(macro)] ?: accountsByKey[macro.id])
                     ?.accounts?.count { it.enabled } ?: 0
+                val calItems = remember(macro, macros) {
+                    com.example.data.ActionCalibrationSupport.collectCalibratableItems(macro, macros, includeSetSiblings = false)
+                }
+                val activeCalCount = calItems.count { item ->
+                    val ov = actionCalibrations[item.storageKey]
+                    ov != null && ov.enabled && ov.hasAnyOverride()
+                }
                 PlayerMacroCard(
                     macro = macro,
                     parentSet = null,
                     localAccountCount = localAccCount,
+                    calibratableCount = calItems.size,
+                    activeCalibrationCount = activeCalCount,
                     isActiveSelected = macro.id == activeMacroId,
                     nowMs = nowMs,
                     logoPath = if (macro.logoImage.isNotBlank()) resolveLogoPath(macro.logoImage) else null,
                     onPlay = { onPlayMacro(macro) },
                     onManageAccounts = { onManageAccounts(macro) },
+                    onOpenActionCalibration = { onOpenActionCalibration(macro) },
                     onTogglePassive = { onTogglePassive(macro) },
                     onDelete = { confirmDeleteMacro = macro }
                 )
@@ -634,7 +650,9 @@ fun PlayerHomeScreen(
 private fun PlayerMacroSetCard(
     set: MacroSet,
     members: List<Macro>,
+    allMacros: List<Macro>,
     accountsByKey: Map<String, PlayerMacroAccounts>,
+    actionCalibrations: Map<String, com.example.data.ActionCalibrationOverride>,
     accountKeyFor: (Macro) -> String,
     expanded: Boolean,
     activeMacroId: String,
@@ -643,6 +661,7 @@ private fun PlayerMacroSetCard(
     onToggleExpand: () -> Unit,
     onPlayMacro: (Macro) -> Unit,
     onManageAccounts: (Macro) -> Unit,
+    onOpenActionCalibration: (Macro) -> Unit,
     onTogglePassive: (Macro) -> Unit,
     onRequestDeleteSet: () -> Unit
 ) {
@@ -754,6 +773,42 @@ private fun PlayerMacroSetCard(
                         }
                     }
                 }
+                val setCalItems = remember(primary, allMacros) {
+                    com.example.data.ActionCalibrationSupport.collectCalibratableItems(primary, allMacros, includeSetSiblings = true)
+                }
+                if (setCalItems.isNotEmpty()) {
+                    val setActiveCalCount = setCalItems.count { item ->
+                        val ov = actionCalibrations[item.storageKey]
+                        ov != null && ov.enabled && ov.hasAnyOverride()
+                    }
+                    OutlinedButton(
+                        onClick = { onOpenActionCalibration(primary) },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, Color(0xFF22D3EE).copy(alpha = if (setActiveCalCount > 0) 0.85f else 0.55f)),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.CenterFocusStrong,
+                            contentDescription = null,
+                            tint = Color(0xFF22D3EE),
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (setActiveCalCount > 0) {
+                                "🎯 Kalibrasi Aksi ($setActiveCalCount/${setCalItems.size} Aktif)"
+                            } else {
+                                "🎯 Kalibrasi Aksi (${setCalItems.size} Gambar / Angka)"
+                            },
+                            color = Color(0xFF67E8F9),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
             }
 
             AnimatedVisibility(visible = expanded) {
@@ -762,16 +817,26 @@ private fun PlayerMacroSetCard(
                     members.forEach { member ->
                         val localAccCount = (accountsByKey[accountKeyFor(member)] ?: accountsByKey[member.id])
                             ?.accounts?.count { it.enabled } ?: 0
+                        val memberCalItems = remember(member, allMacros) {
+                            com.example.data.ActionCalibrationSupport.collectCalibratableItems(member, allMacros, includeSetSiblings = false)
+                        }
+                        val memberActiveCal = memberCalItems.count { item ->
+                            val ov = actionCalibrations[item.storageKey]
+                            ov != null && ov.enabled && ov.hasAnyOverride()
+                        }
                         PlayerMacroCard(
                             macro = member,
                             parentSet = set,
                             localAccountCount = localAccCount,
+                            calibratableCount = memberCalItems.size,
+                            activeCalibrationCount = memberActiveCal,
                             isActiveSelected = member.id == activeMacroId,
                             nowMs = nowMs,
                             logoPath = if (member.logoImage.isNotBlank()) resolveLogoPath(member.logoImage) else null,
                             compact = true,
                             onPlay = { onPlayMacro(member) },
                             onManageAccounts = { onManageAccounts(member) },
+                            onOpenActionCalibration = { onOpenActionCalibration(member) },
                             onTogglePassive = { onTogglePassive(member) },
                             onDelete = null
                         )
@@ -787,12 +852,15 @@ private fun PlayerMacroCard(
     macro: Macro,
     parentSet: MacroSet?,
     localAccountCount: Int,
+    calibratableCount: Int = 0,
+    activeCalibrationCount: Int = 0,
     isActiveSelected: Boolean,
     nowMs: Long,
     logoPath: String?,
     compact: Boolean = false,
     onPlay: () -> Unit,
     onManageAccounts: () -> Unit,
+    onOpenActionCalibration: () -> Unit = {},
     onTogglePassive: () -> Unit,
     onDelete: (() -> Unit)?
 ) {
@@ -947,6 +1015,39 @@ private fun PlayerMacroCard(
                             "Atur Akun Saya ($localAccountCount Aktif • ${macro.accountSwitch.method.shortLabel})"
                         },
                         color = if (needsSetup) Color(0xFFFDE68A) else Color(0xFF7DD3FC),
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            if (calibratableCount > 0) {
+                OutlinedButton(
+                    onClick = onOpenActionCalibration,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        Color(0xFF22D3EE).copy(alpha = if (activeCalibrationCount > 0) 0.85f else 0.55f)
+                    ),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.CenterFocusStrong,
+                        contentDescription = null,
+                        tint = Color(0xFF22D3EE),
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = if (activeCalibrationCount > 0) {
+                            "🎯 Kalibrasi Aksi ($activeCalibrationCount/$calibratableCount Aktif)"
+                        } else {
+                            "🎯 Kalibrasi Aksi ($calibratableCount Gambar / Angka)"
+                        },
+                        color = Color(0xFF67E8F9),
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,

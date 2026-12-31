@@ -49,6 +49,7 @@ class MacroViewModel(private val appContext: Context) : ViewModel() {
     val images: StateFlow<List<ImageAsset>> = store.images
     val imageFolders: StateFlow<List<String>> = store.imageFolders
     val settings: StateFlow<AppSettings> = store.settings
+    val actionCalibrations: StateFlow<Map<String, com.example.data.ActionCalibrationOverride>> = store.actionCalibrations
 
     private val _permissions = MutableStateFlow(PermissionHealth())
     val permissions: StateFlow<PermissionHealth> = _permissions.asStateFlow()
@@ -643,6 +644,47 @@ class MacroViewModel(private val appContext: Context) : ViewModel() {
             else "Kalibrasi perangkat dimatikan / direset."
         )
     }
+
+    fun saveActionCalibrationNumber(storageKey: String, label: String, number: Double, screenW: Int, screenH: Int) {
+        val cur = store.getActionCalibration(storageKey) ?: com.example.data.ActionCalibrationOverride()
+        store.saveActionCalibration(
+            storageKey,
+            cur.copy(
+                enabled = true,
+                screenWidth = if (cur.screenWidth > 0) cur.screenWidth else screenW,
+                screenHeight = if (cur.screenHeight > 0) cur.screenHeight else screenH,
+                targetNumber = number
+            )
+        )
+        _messages.tryEmit("🎯 Nilai kalibrasi '$label' disimpan.")
+    }
+
+    fun setActionCalibrationEnabled(storageKey: String, enabled: Boolean) {
+        store.setActionCalibrationEnabled(storageKey, enabled)
+    }
+
+    fun setActionCalibrationFullScreenRegion(storageKey: String, label: String, screenW: Int, screenH: Int) {
+        val cur = store.getActionCalibration(storageKey) ?: com.example.data.ActionCalibrationOverride()
+        store.saveActionCalibration(
+            storageKey,
+            cur.copy(
+                enabled = true,
+                screenWidth = if (cur.screenWidth > 0) cur.screenWidth else screenW,
+                screenHeight = if (cur.screenHeight > 0) cur.screenHeight else screenH,
+                region = null,
+                fullScreenRegionOverride = true
+            )
+        )
+        _messages.tryEmit("🎯 Area kalibrasi '$label' diatur ke Layar Penuh.")
+    }
+
+    fun resetActionCalibration(storageKey: String, label: String) {
+        store.resetActionCalibration(storageKey)
+        _messages.tryEmit("Kalibrasi '$label' direset ke bawaan macro.")
+    }
+
+    fun calibrationImagePath(fileName: String): String? =
+        if (fileName.isBlank()) null else store.getCalibrationImageFile(fileName)?.takeIf { it.exists() }?.absolutePath
 
     fun importFromUri(uri: Uri) {
         viewModelScope.launch {

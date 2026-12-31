@@ -45,6 +45,7 @@ class PlayerViewModel(private val appContext: Context) : ViewModel() {
     val macroSets: StateFlow<List<MacroSet>> = store.macroSets
     val accountsByKey: StateFlow<Map<String, PlayerMacroAccounts>> = accountStore.accountsByKey
     val screenCalibration: StateFlow<DeviceScreenCalibration> = store.screenCalibration
+    val actionCalibrations: StateFlow<Map<String, com.example.data.ActionCalibrationOverride>> = store.actionCalibrations
 
     private val _permissions = MutableStateFlow(PlayerPermissions())
     val permissions: StateFlow<PlayerPermissions> = _permissions.asStateFlow()
@@ -84,6 +85,33 @@ class PlayerViewModel(private val appContext: Context) : ViewModel() {
         } else {
             "Kalibrasi perangkat dimatikan / direset."
         }
+        PlayerSafeLogBus.info(msg)
+        _messages.tryEmit(msg)
+    }
+
+    fun saveActionCalibrationNumber(storageKey: String, label: String, number: Double, screenW: Int, screenH: Int) {
+        val cur = store.getActionCalibration(storageKey) ?: com.example.data.ActionCalibrationOverride()
+        store.saveActionCalibration(
+            storageKey,
+            cur.copy(
+                enabled = true,
+                screenWidth = if (cur.screenWidth > 0) cur.screenWidth else screenW,
+                screenHeight = if (cur.screenHeight > 0) cur.screenHeight else screenH,
+                targetNumber = number
+            )
+        )
+        val msg = "🎯 Nilai kalibrasi '$label' disimpan."
+        PlayerSafeLogBus.info(msg)
+        _messages.tryEmit(msg)
+    }
+
+    fun setActionCalibrationEnabled(storageKey: String, enabled: Boolean) {
+        store.setActionCalibrationEnabled(storageKey, enabled)
+    }
+
+    fun resetActionCalibration(storageKey: String, label: String) {
+        store.resetActionCalibration(storageKey)
+        val msg = "Kalibrasi '$label' direset ke bawaan .wjm."
         PlayerSafeLogBus.info(msg)
         _messages.tryEmit(msg)
     }

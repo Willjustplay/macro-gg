@@ -1407,6 +1407,8 @@ data class Macro(
     val remoteId: String = "",
     /** Per-action Telegram/Discord bot control settings keyed by [Action.id]. */
     val actionRemoteControls: Map<String, ActionRemoteControl> = emptyMap(),
+    /** Per-action player/locked calibration permissions (Image & Number OCR actions only) keyed by [Action.id]. */
+    val actionCalibrations: Map<String, ActionCalibrationSpec> = emptyMap(),
     /** Optional external Wjust Vision AI Plugin configuration (off by default). */
     val aiConfig: AiPluginConfig = AiPluginConfig(),
     val createdAt: Long = System.currentTimeMillis(),

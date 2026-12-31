@@ -2345,6 +2345,15 @@ object AutomationCoordinator {
         override fun onOneShotRemoteActionConsumed(macroId: String, actionId: String) =
             onOneShotConsumedFn(macroId, actionId)
 
+        override fun resolveActionCalibration(
+            macro: Macro,
+            actionId: String
+        ): com.example.data.ActionCalibrationOverride? =
+            localStore?.resolveActionCalibration(macro, actionId)
+
+        override fun loadCalibrationTemplate(fileName: String): PreparedTemplate? =
+            localStore?.loadCalibrationTemplate(fileName)
+
         override suspend fun pressBack(): Boolean = MacroAccessibilityService.dispatchGlobalBack()
 
         override fun currentForegroundPackage(): String = MacroAccessibilityService.lastForegroundPackage

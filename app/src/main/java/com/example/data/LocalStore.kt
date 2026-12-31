@@ -76,6 +76,9 @@ class LocalStore(context: Context) {
     private val farmingStatsFile = File(rootDir, "farming_stats.json")
     private val afkGuardFile = File(rootDir, "afk_guard_config.json")
     private val schedulesFile = File(rootDir, "schedules.json")
+    private val actionCalibrationsFile = File(rootDir, "action_calibrations_v1.json")
+    private val actionCalImagesDir = File(rootDir, "action_cal_images").apply { mkdirs() }
+    private val calibrationTemplateCache = LruCache<String, PreparedTemplate>(24)
 
     private val _notificationConfig = MutableStateFlow(loadNotificationConfig())
     val notificationConfig: StateFlow<NotificationConfig> = _notificationConfig.asStateFlow()
@@ -88,6 +91,9 @@ class LocalStore(context: Context) {
 
     private val _schedules = MutableStateFlow(loadSchedules())
     val schedules: StateFlow<List<MacroSchedule>> = _schedules.asStateFlow()
+
+    private val _actionCalibrations = MutableStateFlow(loadActionCalibrations())
+    val actionCalibrations: StateFlow<Map<String, ActionCalibrationOverride>> = _actionCalibrations.asStateFlow()
 
     init {
         effectiveNowMs()
@@ -179,6 +185,100 @@ class LocalStore(context: Context) {
 
     fun saveScreenCalibration(calibration: com.example.data.DeviceScreenCalibration) {
         saveSettings(_settings.value.copy(screenCalibration = calibration.sanitized()))
+    }
+
+    // ---- Device-Local Per-Action Calibration Overrides (Image & Number OCR — Never exported in .zip / .wjm) ----
+
+    private fun loadActionCalibrations(): Map<String, ActionCalibrationOverride> {
+        if (!actionCalibrationsFile.exists()) return emptyMap()
+        return runCatching {
+            json.decodeFromString<Map<String, ActionCalibrationOverride>>(actionCalibrationsFile.readText())
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun persistActionCalibrations(map: Map<String, ActionCalibrationOverride>) {
+        runCatching {
+            rootDir.mkdirs()
+            actionCalibrationsFile.writeText(json.encodeToString(map))
+        }
+        _actionCalibrations.value = map
+    }
+
+    fun getActionCalibration(storageKey: String): ActionCalibrationOverride? =
+        _actionCalibrations.value[storageKey]
+
+    fun resolveActionCalibration(macro: Macro, actionId: String): ActionCalibrationOverride? {
+        val key = ActionCalibrationSupport.storageKey(macro, actionId) ?: return null
+        return _actionCalibrations.value[key]
+    }
+
+    fun saveActionCalibration(storageKey: String, override: ActionCalibrationOverride): ActionCalibrationOverride {
+        val stamped = override.copy(updatedAt = System.currentTimeMillis())
+        val next = _actionCalibrations.value.toMutableMap()
+        if (!stamped.hasAnyOverride()) {
+            next.remove(storageKey)
+        } else {
+            next[storageKey] = stamped
+        }
+        persistActionCalibrations(next)
+        return stamped
+    }
+
+    fun saveActionCalibrationImage(
+        storageKey: String,
+        bitmap: Bitmap,
+        screenWidth: Int,
+        screenHeight: Int
+    ): ActionCalibrationOverride {
+        actionCalImagesDir.mkdirs()
+        val prev = _actionCalibrations.value[storageKey]
+        val fileName = "cal_${sanitizeFileName(storageKey)}_${System.currentTimeMillis()}.png"
+        val outFile = File(actionCalImagesDir, fileName)
+        bitmap.savePng(outFile)
+        prev?.overrideImageFile?.takeIf { it.isNotBlank() && it != fileName }?.let { oldName ->
+            runCatching { File(actionCalImagesDir, oldName).delete() }
+        }
+        calibrationTemplateCache.evictAll()
+        val next = (prev ?: ActionCalibrationOverride()).copy(
+            enabled = true,
+            screenWidth = screenWidth.coerceAtLeast(1),
+            screenHeight = screenHeight.coerceAtLeast(1),
+            overrideImageFile = fileName,
+            updatedAt = System.currentTimeMillis()
+        )
+        return saveActionCalibration(storageKey, next)
+    }
+
+    fun setActionCalibrationEnabled(storageKey: String, enabled: Boolean) {
+        val cur = _actionCalibrations.value[storageKey] ?: return
+        saveActionCalibration(storageKey, cur.copy(enabled = enabled))
+    }
+
+    fun resetActionCalibration(storageKey: String) {
+        val cur = _actionCalibrations.value[storageKey] ?: return
+        if (cur.overrideImageFile.isNotBlank()) {
+            runCatching { File(actionCalImagesDir, cur.overrideImageFile).delete() }
+            calibrationTemplateCache.evictAll()
+        }
+        val next = _actionCalibrations.value.toMutableMap()
+        next.remove(storageKey)
+        persistActionCalibrations(next)
+    }
+
+    fun getCalibrationImageFile(fileName: String): File? {
+        val clean = fileName.substringAfterLast('/').substringAfterLast('\\').trim()
+        if (clean.isBlank()) return null
+        return File(actionCalImagesDir, clean).takeIf { it.isFile }
+    }
+
+    fun loadCalibrationTemplate(fileName: String): PreparedTemplate? {
+        val file = getCalibrationImageFile(fileName) ?: return null
+        val key = "${file.name}@${file.lastModified()}"
+        calibrationTemplateCache.get(key)?.let { return it }
+        val frame = file.decodeFrame() ?: return null
+        val prepared = PreparedTemplate(file.name, frame)
+        calibrationTemplateCache.put(key, prepared)
+        return prepared
     }
 
     // ---- Local Notification Config & Farming Statistics (Never exported in .zip / .wjm) ----

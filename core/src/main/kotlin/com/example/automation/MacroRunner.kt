@@ -8,6 +8,9 @@ import com.example.data.AccountScrollDirection
 import com.example.data.AccountSwitchMethod
 import com.example.data.AccountTriggerMode
 import com.example.data.Action
+import com.example.data.ActionCalibrationOverride
+import com.example.data.ActionCalibrationSpec
+import com.example.data.ActionCalibrationSupport
 import com.example.data.ActionRemoteControl
 import com.example.data.AiErrorType
 import com.example.data.AiMatchCandidate
@@ -175,6 +178,10 @@ interface MacroRuntime {
         loadMacro(macro.id)?.actionRemoteControls?.get(actionId) ?: macro.actionRemoteControls[actionId]
     /** Called when a [RemoteActionMode.ONE_SHOT] action is triggered so live state & storage immediately reset to OFF. */
     fun onOneShotRemoteActionConsumed(macroId: String, actionId: String) {}
+    /** Resolves local device-only per-action calibration override for an approved Image or Number action. */
+    fun resolveActionCalibration(macro: Macro, actionId: String): ActionCalibrationOverride? = null
+    /** Loads a device-local cropped replacement template PNG from `action_cal_images/` (1:1 device resolution). */
+    fun loadCalibrationTemplate(fileName: String): PreparedTemplate? = null
     /** Returns true when the external Wjust Vision AI Plugin APK is installed and ready. */
     fun isAiPluginAvailable(): Boolean = false
     /** Tier 2 AI image match verification / refinement over Top-K NCC candidates. */
@@ -1925,6 +1932,24 @@ class MacroRunner(
         ImageMatchMode.SHAPE_ONLY -> TemplateMatchMode.SHAPE_ONLY
     }
 
+    /**
+     * Resolves an active local per-action calibration override ONLY when:
+     * 1) The action is a supported Image or Number OCR action,
+     * 2) The macro creator explicitly enabled calibration (`spec.enabled == true`), and
+     * 3) The local device override exists and is enabled (`override.enabled == true`).
+     */
+    private fun activeCalibrationFor(
+        macro: Macro,
+        action: Action
+    ): Pair<ActionCalibrationSpec, ActionCalibrationOverride>? {
+        if (!ActionCalibrationSupport.supportsCalibration(action)) return null
+        val spec = macro.actionCalibrations[action.id] ?: return null
+        if (!spec.enabled) return null
+        val ov = runtime.resolveActionCalibration(macro, action.id) ?: return null
+        if (!ov.enabled || !ov.hasAnyOverride()) return null
+        return spec to ov
+    }
+
     private suspend fun executeImageAction(
         action: ImageAction,
         macro: Macro,
@@ -1933,26 +1958,48 @@ class MacroRunner(
         depth: Int
     ): FlowControl {
         val visionMatchMode = action.matchMode.toVisionMode()
+        val activeCal = activeCalibrationFor(macro, action)
+        val calSpec = activeCal?.first
+        val calOverride = activeCal?.second
         val targetNames = action.allTargetImageNames()
-        if (targetNames.isEmpty()) {
-            runtime.log(LogLevel.WARN, "Deteksi Gambar dilewati: belum ada gambar dipilih.")
-            return FlowControl.NEXT
-        }
 
         data class ScanTarget(
             val name: String,
             val template: PreparedTemplate,
-            val weight: Int
+            val weight: Int,
+            val isLocalOverride: Boolean = false
         )
 
-        val loadedTargets = ArrayList<ScanTarget>(targetNames.size)
+        val loadedTargets = ArrayList<ScanTarget>(targetNames.size.coerceAtLeast(1))
         val missingNames = ArrayList<String>()
-        for (name in targetNames) {
-            val tpl = runtime.loadTemplate(name)
-            if (tpl != null) {
-                loadedTargets += ScanTarget(name, tpl, action.probabilityWeightFor(name))
-            } else {
-                missingNames += name
+        val overrideImgFile = if (calSpec?.allowReplaceImage == true && calOverride != null) {
+            calOverride.overrideImageFile.trim()
+        } else ""
+        if (overrideImgFile.isNotBlank()) {
+            val localTpl = runtime.loadCalibrationTemplate(overrideImgFile)
+            if (localTpl != null) {
+                val calName = calSpec?.displayLabel(targetNames.firstOrNull().orEmpty().ifBlank { "Kalibrasi" })
+                    ?: "Kalibrasi"
+                loadedTargets += ScanTarget(
+                    name = "$calName (Kalibrasi)",
+                    template = localTpl,
+                    weight = 100,
+                    isLocalOverride = true
+                )
+            }
+        }
+        if (loadedTargets.isEmpty()) {
+            if (targetNames.isEmpty()) {
+                runtime.log(LogLevel.WARN, "Deteksi Gambar dilewati: belum ada gambar dipilih.")
+                return FlowControl.NEXT
+            }
+            for (name in targetNames) {
+                val tpl = runtime.loadTemplate(name)
+                if (tpl != null) {
+                    loadedTargets += ScanTarget(name, tpl, action.probabilityWeightFor(name))
+                } else {
+                    missingNames += name
+                }
             }
         }
         if (loadedTargets.isEmpty()) {
@@ -2191,7 +2238,11 @@ class MacroRunner(
                 sawFrame = true
                 lastCapturedFrame = frame
                 val frameTransform = scaledTransform(macro, frame.width, frame.height)
-                val scaledRegion = action.region?.let { frameTransform.scaleRegion(it) }
+                val scaledRegion = if (calSpec?.allowAdjustRegion == true && calOverride != null && calOverride.hasRegionOverride()) {
+                    calOverride.scaledRegionFor(frame.width, frame.height)
+                } else {
+                    action.region?.let { frameTransform.scaleRegion(it) }
+                }
                 lastScaledRegion = scaledRegion
                 val (frameOffX, frameOffY) = frameTransform.scaleDelta(action.offsetX, action.offsetY)
                 val jitterFrameMargin = frameTransform.scaleDistance(macro.jitterPx)
@@ -2390,10 +2441,16 @@ class MacroRunner(
                             fastScales += sx to sy
                         }
                     }
-                    if (macro.autoScaleResolution) {
-                        discoveredTemplateScale[tplKey]?.let { addFastScale(it, it) }
+                    if (target.isLocalOverride && calOverride != null) {
+                        val (lsx, lsy) = calOverride.templateScaleForFrame(frame.width, frame.height)
+                        addFastScale(lsx, lsy)
+                        addFastScale(1.0, 1.0)
+                    } else {
+                        if (macro.autoScaleResolution) {
+                            discoveredTemplateScale[tplKey]?.let { addFastScale(it, it) }
+                        }
+                        baseScales.forEach { (sx, sy) -> addFastScale(sx, sy) }
                     }
-                    baseScales.forEach { (sx, sy) -> addFastScale(sx, sy) }
 
                     var targetHit: MatchResult? = null
                     var targetScale = 1.0
@@ -4260,9 +4317,21 @@ class MacroRunner(
         val liveW = runtime.screenWidth.coerceAtLeast(4)
         val liveH = runtime.screenHeight.coerceAtLeast(4)
         val transform = scaledTransform(macro, liveW, liveH)
-        val scaledRegion = action.region?.let { transform.scaleRegion(it) }
-        val deadline = runtime.nowMs() + action.timeoutMs.coerceAtLeast(0L)
-        var lastOutcome = TextConditionEvaluator.evaluate(action, emptyList())
+        val activeCal = activeCalibrationFor(macro, action)
+        val calSpec = activeCal?.first
+        val calOverride = activeCal?.second
+        val effectiveAction = if (action.compareMode.isNumeric && calSpec?.allowEditNumber == true && calOverride?.targetNumber != null) {
+            action.copy(targetNumber = calOverride.targetNumber)
+        } else {
+            action
+        }
+        val scaledRegion = if (calSpec?.allowAdjustRegion == true && calOverride != null && calOverride.hasRegionOverride()) {
+            calOverride.scaledRegionFor(liveW, liveH)
+        } else {
+            effectiveAction.region?.let { transform.scaleRegion(it) }
+        }
+        val deadline = runtime.nowMs() + effectiveAction.timeoutMs.coerceAtLeast(0L)
+        var lastOutcome = TextConditionEvaluator.evaluate(effectiveAction, emptyList())
         var lastBlocks: List<OcrBlock> = emptyList()
         var sawBlocks = false
 
@@ -4278,7 +4347,7 @@ class MacroRunner(
 
         var lastTextBannedFrame: Frame? = null
         var verifiedSafeTextBlock = false
-        val isNumericMode = action.compareMode.isNumeric
+        val isNumericMode = effectiveAction.compareMode.isNumeric
         var lastStableMismatchNumbers: List<Double>? = null
         var stableMismatchStreak = 0
 
@@ -4286,7 +4355,7 @@ class MacroRunner(
             runtime.waitIfPaused()
             checkStuckRecovery(macro, startedAt, maxDurationMs, depth)?.let { return it }
 
-            val globalGuard = if (action.clickOnFound) activeBannedGuardMacro(macro) else null
+            val globalGuard = if (effectiveAction.clickOnFound) activeBannedGuardMacro(macro) else null
             var lazyBannedFrame: Frame? = null
             var capturedForBan = false
             fun getBannedFrame(): Frame? {
@@ -4326,7 +4395,7 @@ class MacroRunner(
                 sawBlocks = true
                 lastBlocks = fastBlocks
             }
-            val fastOutcome = TextConditionEvaluator.evaluate(action, fastBlocks)
+            val fastOutcome = TextConditionEvaluator.evaluate(effectiveAction, fastBlocks)
             updateBestOutcome(fastOutcome)
             if (fastOutcome.matched) {
                 lastTextBannedFrame = lazyBannedFrame
@@ -4342,7 +4411,7 @@ class MacroRunner(
             val shouldRunEnhanced = when {
                 fastBlocks.isEmpty() -> true
                 isNumericMode -> fastOutcome.allNumbers.isEmpty() || fastOutcome.bestConfidence < 0.72f
-                else -> fastOutcome.bestConfidence < 0.75f || fastOutcome.allText.length < action.query.trim().length
+                else -> fastOutcome.bestConfidence < 0.75f || fastOutcome.allText.length < effectiveAction.query.trim().length
             }
             if (shouldRunEnhanced) {
                 val enhancedBlocks = filterSafeBlocks(
@@ -4351,7 +4420,7 @@ class MacroRunner(
                 if (enhancedBlocks.isNotEmpty()) {
                     sawBlocks = true
                     // Evaluate enhanced blocks cleanly on their own so contrast noise cannot merge into fast reads
-                    val enhOutcome = TextConditionEvaluator.evaluate(action, enhancedBlocks)
+                    val enhOutcome = TextConditionEvaluator.evaluate(effectiveAction, enhancedBlocks)
                     if (enhOutcome.matched || enhOutcome.allNumbers.isNotEmpty() || fastBlocks.isEmpty()) {
                         lastBlocks = enhancedBlocks
                         iterOutcome = enhOutcome
@@ -4369,7 +4438,7 @@ class MacroRunner(
 
             // Fast-exit when a clear, stable non-matching number is already displayed on screen
             // (avoids stalling for the entire 3000ms timeout on static non-target numbers).
-            if (isNumericMode && action.fastExitOnMismatch) {
+            if (isNumericMode && effectiveAction.fastExitOnMismatch) {
                 val readNums = iterOutcome.allNumbers
                 if (readNums.isNotEmpty() && iterOutcome.bestConfidence >= 0.70f) {
                     if (readNums == lastStableMismatchNumbers) {
@@ -4392,15 +4461,15 @@ class MacroRunner(
 
         if (runtime.isVisualDebugEnabled()) {
             val preview = when {
-                lastOutcome.matched && action.compareMode.isNumeric && lastOutcome.parsedNumber != null ->
+                lastOutcome.matched && effectiveAction.compareMode.isNumeric && lastOutcome.parsedNumber != null ->
                     formatPlainNumber(lastOutcome.parsedNumber!!)
                 lastOutcome.matched -> lastOutcome.matchedText.take(28)
                 else -> lastOutcome.allText.take(28).ifBlank { "(kosong)" }
             }
-            val label = if (action.compareMode.isNumeric) {
-                "OCR ${action.compareMode.shortLabel} ${formatPlainNumber(action.targetNumber)}"
+            val label = if (effectiveAction.compareMode.isNumeric) {
+                "OCR ${effectiveAction.compareMode.shortLabel} ${formatPlainNumber(effectiveAction.targetNumber)}"
             } else {
-                "OCR '${action.query.take(16)}'"
+                "OCR '${effectiveAction.query.take(16)}'"
             }
             runtime.onVisualDebug(
                 VisualDebugEvent.OcrCheck(
@@ -4414,10 +4483,10 @@ class MacroRunner(
         }
 
         if (lastOutcome.matched) {
-            val detail = if (action.compareMode.isNumeric && lastOutcome.parsedNumber != null) {
+            val detail = if (effectiveAction.compareMode.isNumeric && lastOutcome.parsedNumber != null) {
                 val pStr = formatPlainNumber(lastOutcome.parsedNumber!!)
-                val tStr = formatPlainNumber(action.targetNumber)
-                "nilai=$pStr (${action.compareMode.shortLabel} $tStr)"
+                val tStr = formatPlainNumber(effectiveAction.targetNumber)
+                "nilai=$pStr (${effectiveAction.compareMode.shortLabel} $tStr)"
             } else {
                 "\"${lastOutcome.matchedText}\""
             }
@@ -4429,7 +4498,7 @@ class MacroRunner(
                 )
             }
             markProgress()
-            if (action.clickOnFound) {
+            if (effectiveAction.clickOnFound) {
                 val cx = lastOutcome.matchedBlock?.centerX
                     ?: scaledRegion?.let { it.left + it.width / 2 }
                     ?: (liveW / 2)
@@ -4448,23 +4517,23 @@ class MacroRunner(
                 ) runtime.onActionExecuted()
             }
             return handleBranch(
-                action.thenActions, action.foundMode, macro, startedAt, maxDurationMs, depth,
-                targetBranchId = action.foundBranchId
+                effectiveAction.thenActions, effectiveAction.foundMode, macro, startedAt, maxDurationMs, depth,
+                targetBranchId = effectiveAction.foundBranchId
             )
         } else {
             val readInfo = when {
                 !sawBlocks -> "tidak ada teks terbaca (pastikan area baca menutupi teks/angka)"
-                action.compareMode.isNumeric -> {
+                effectiveAction.compareMode.isNumeric -> {
                     val numsStr = lastOutcome.allNumbers.take(5).map { formatPlainNumber(it) }
-                    val tStr = formatPlainNumber(action.targetNumber)
-                    "terbaca=\"${lastOutcome.allText.take(36)}\", angka=$numsStr, syarat ${action.compareMode.shortLabel} $tStr"
+                    val tStr = formatPlainNumber(effectiveAction.targetNumber)
+                    "terbaca=\"${lastOutcome.allText.take(36)}\", angka=$numsStr, syarat ${effectiveAction.compareMode.shortLabel} $tStr"
                 }
                 else -> "terbaca=\"${lastOutcome.allText.take(40)}\""
             }
             runtime.log(LogLevel.INFO, "Teks/Nilai belum cocok ($readInfo).")
             return handleBranch(
-                action.elseActions, action.notFound, macro, startedAt, maxDurationMs, depth,
-                targetBranchId = action.notFoundBranchId
+                effectiveAction.elseActions, effectiveAction.notFound, macro, startedAt, maxDurationMs, depth,
+                targetBranchId = effectiveAction.notFoundBranchId
             )
         }
     }
@@ -5678,7 +5747,14 @@ class MacroRunner(
                 val liveW = runtime.screenWidth.coerceAtLeast(4)
                 val liveH = runtime.screenHeight.coerceAtLeast(4)
                 val transform = scaledTransform(macro, liveW, liveH)
-                val scaledRegion = action.region?.let { transform.scaleRegion(it) }
+                val activeCal = activeCalibrationFor(macro, action)
+                val calSpec = activeCal?.first
+                val calOverride = activeCal?.second
+                val scaledRegion = if (calSpec?.allowAdjustRegion == true && calOverride != null && calOverride.hasRegionOverride()) {
+                    calOverride.scaledRegionFor(liveW, liveH)
+                } else {
+                    action.region?.let { transform.scaleRegion(it) }
+                }
                 val deadline = runtime.nowMs() + action.ocrTimeoutMs.coerceAtLeast(0L)
                 var parsedNumber: Double? = null
                 var lastBlocks: List<OcrBlock> = emptyList()

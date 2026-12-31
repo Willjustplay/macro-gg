@@ -121,11 +121,16 @@ import androidx.compose.ui.zIndex
 import com.example.automation.FloatingOverlayService
 import com.example.automation.PickedPixel
 import com.example.data.Action
+import com.example.data.ActionCalibrationKind
+import com.example.data.ActionCalibrationSpec
+import com.example.data.ActionCalibrationSupport
 import com.example.data.ActionKind
 import com.example.data.ActionRemoteControl
 import com.example.data.ClickAction
 import com.example.data.RemoteActionMode
 import com.example.data.RemoteIdSanitizer
+import com.example.data.pruneOrphanActionCalibrations
+import com.example.data.withActionCalibration
 import com.example.data.withActionRemoteControl
 import com.example.data.ColorAction
 import com.example.data.ContainerRef
@@ -241,7 +246,7 @@ fun MacroEditorScreen(
         dragPreviewActions = null
         val cur = latestMacro
         when (latestEditorTab) {
-            0 -> latestOnUpdateMacro(cur.updateBranchActions(latestSelectedBranchId, block))
+            0 -> latestOnUpdateMacro(cur.updateBranchActions(latestSelectedBranchId, block).pruneOrphanActionCalibrations())
             1 -> {
                 val wasEmpty = cur.stuckActions.isEmpty()
                 val nextStuck = block(cur.stuckActions)
@@ -250,7 +255,7 @@ fun MacroEditorScreen(
                         stuckActions = nextStuck,
                         stuckRecoveryMode = if (wasEmpty && nextStuck.isNotEmpty()) StuckRecoveryMode.RUN_WATCHDOG_ACTIONS else cur.stuckRecoveryMode,
                         autoRecoverStuckSec = if (wasEmpty && nextStuck.isNotEmpty() && cur.autoRecoverStuckSec <= 0) 60 else cur.autoRecoverStuckSec
-                    )
+                    ).pruneOrphanActionCalibrations()
                 )
             }
             3 -> {
@@ -262,7 +267,7 @@ fun MacroEditorScreen(
                             enabled = if (wasEmpty && nextSwitch.isNotEmpty()) true else cur.accountSwitch.enabled,
                             switchActions = nextSwitch
                         )
-                    )
+                    ).pruneOrphanActionCalibrations()
                 )
             }
         }
@@ -977,6 +982,7 @@ fun MacroEditorScreen(
                         depth = 0,
                         imageByName = imageByName,
                         actionRemoteControls = macro.actionRemoteControls,
+                        actionCalibrations = macro.actionCalibrations,
                         modifier = Modifier.animateItem(
                             placementSpec = if (isDragging) null else spring(stiffness = Spring.StiffnessMediumLow)
                         ),
@@ -1148,6 +1154,17 @@ fun MacroEditorScreen(
                 .filter { it.isNotEmpty() }
                 .toSet(),
             macroRemoteIdHint = macro.remoteId,
+            actionCalibration = macro.actionCalibrations[act.id],
+            onSaveFull = { updated, remoteCtrl, calSpec ->
+                val withAction = macro.updateAnyAction(updated.id) { updated }
+                onUpdateMacro(
+                    withAction
+                        .withActionRemoteControl(updated.id, remoteCtrl)
+                        .withActionCalibration(updated, calSpec)
+                        .pruneOrphanActionCalibrations()
+                )
+                editingAction = null
+            },
             onSaveWithRemote = { updated, remoteCtrl ->
                 val withAction = macro.updateAnyAction(updated.id) { updated }
                 onUpdateMacro(withAction.withActionRemoteControl(updated.id, remoteCtrl))
@@ -1280,6 +1297,7 @@ private fun ActionNodeCard(
     depth: Int,
     imageByName: Map<String, ImageAsset>,
     actionRemoteControls: Map<String, ActionRemoteControl> = emptyMap(),
+    actionCalibrations: Map<String, ActionCalibrationSpec> = emptyMap(),
     modifier: Modifier = Modifier,
     isDragging: Boolean = false,
     dragOffsetY: Float = 0f,
@@ -1443,6 +1461,21 @@ private fun ActionNodeCard(
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.SemiBold,
                             color = badgeColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    val calSpec = actionCalibrations[action.id]
+                    if (calSpec != null && calSpec.enabled && ActionCalibrationSupport.supportsCalibration(action)) {
+                        val calColor = if (calSpec.kind == ActionCalibrationKind.IMAGE) Color(0xFF06B6D4) else Color(0xFFF59E0B)
+                        val calLabel = calSpec.label.trim().ifBlank {
+                            if (calSpec.kind == ActionCalibrationKind.IMAGE) "Ganti Gambar / Area" else "Edit Angka / Area OCR"
+                        }
+                        Text(
+                            text = "🎯 Kalibrasi: $calLabel",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = calColor,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -1681,6 +1714,7 @@ private fun ActionNodeCard(
                                             depth = depth + 1,
                                             imageByName = imageByName,
                                             actionRemoteControls = actionRemoteControls,
+                                            actionCalibrations = actionCalibrations,
                                             modifier = Modifier.onGloballyPositioned { coords ->
                                                 childHeights[child.id] = coords.size.height
                                             },

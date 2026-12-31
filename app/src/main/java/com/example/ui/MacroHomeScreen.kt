@@ -1814,9 +1814,10 @@ private fun MacroListCard(
                 }
             }
 
-            // Security / Expiry / Passive / Auto-Scale / Watchdog / Banned Guard / Multi-Account / Humanizer / Bot ID badges row
+            // Security / Expiry / Passive / Auto-Scale / Watchdog / Banned Guard / Multi-Account / Humanizer / Bot ID / Calibration badges row
             val hasBotRemote = macro.remoteControlEnabled && macro.remoteId.isNotBlank()
-            if (effectivelyLocked || macro.isPassive || remainingLabel != null || isTampered || scaleTransform.isScaling || hasWatchdog || hasBannedGuard || hasMultiAccount || hasHumanizer || hasBotRemote) {
+            val hasActionCalibrations = macro.actionCalibrations.values.any { it.enabled }
+            if (effectivelyLocked || macro.isPassive || remainingLabel != null || isTampered || scaleTransform.isScaling || screenCalibration.hasActiveAdjustment || hasActionCalibrations || hasWatchdog || hasBannedGuard || hasMultiAccount || hasHumanizer || hasBotRemote) {
                 Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (isTampered) FeatureTag("⚠ Tidak Valid", Color(0xFFEF4444))
                     if (effectivelyLocked) FeatureTag("🔒 Terkunci", Color(0xFFA78BFA))
@@ -1829,8 +1830,8 @@ private fun MacroListCard(
                     if (hasBotRemote) {
                         FeatureTag("🤖 ID:${macro.remoteId}", Color(0xFF38BDF8))
                     }
-                    if (scaleTransform.isScaling || effectivelyLocked || screenCalibration.hasActiveAdjustment) {
-                        val scaleTint = if (macro.autoScaleResolution || screenCalibration.hasActiveAdjustment) Color(0xFF06B6D4) else Color(0xFF64748B)
+                    if (scaleTransform.isScaling || effectivelyLocked || screenCalibration.hasActiveAdjustment || hasActionCalibrations) {
+                        val scaleTint = if (macro.autoScaleResolution || screenCalibration.hasActiveAdjustment || hasActionCalibrations) Color(0xFF06B6D4) else Color(0xFF64748B)
                         Surface(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(6.dp))
@@ -1840,6 +1841,7 @@ private fun MacroListCard(
                         ) {
                             Text(
                                 text = when {
+                                    hasActionCalibrations -> "🎯 Kalibrasi Aksi"
                                     screenCalibration.hasActiveAdjustment -> "🎯 Kalibrasi"
                                     macro.autoScaleResolution -> "📐 Auto-Scale"
                                     else -> "📐 Scale OFF"

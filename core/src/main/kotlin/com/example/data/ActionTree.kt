@@ -392,3 +392,37 @@ fun Macro.pruneOrphanRemoteControls(): Macro {
     return if (cleaned.size == actionRemoteControls.size) this else copy(actionRemoteControls = cleaned)
 }
 
+/**
+ * Updates or removes the [ActionCalibrationSpec] entry for [actionId].
+ * Strictly ignores non-calibratable action kinds (only ImageAction, numeric TextAction, and READ_OCR_NUMBER).
+ */
+fun Macro.withActionCalibration(action: Action, spec: ActionCalibrationSpec?): Macro {
+    val kind = ActionCalibrationSupport.kindFor(action)
+    val updated = actionCalibrations.toMutableMap()
+    if (kind == null || spec == null || !spec.enabled) {
+        updated.remove(action.id)
+    } else {
+        val existingKey = actionCalibrations[action.id]?.stableKey?.takeIf { it.isNotBlank() }
+        val stableKey = spec.stableKey.trim().ifBlank { existingKey ?: action.id }
+        updated[action.id] = spec.copy(
+            enabled = true,
+            stableKey = stableKey,
+            kind = kind,
+            allowReplaceImage = if (kind == ActionCalibrationKind.IMAGE) spec.allowReplaceImage else false,
+            allowEditNumber = if (ActionCalibrationSupport.supportsNumberEdit(action)) spec.allowEditNumber else false
+        )
+    }
+    return copy(actionCalibrations = updated)
+}
+
+/** Removes any stale or unsupported [actionCalibrations] entries whose action IDs no longer exist or changed mode. */
+fun Macro.pruneOrphanActionCalibrations(): Macro {
+    if (actionCalibrations.isEmpty()) return this
+    val validById = allActionsSequence()
+        .filter { ActionCalibrationSupport.supportsCalibration(it) }
+        .associateBy { it.id }
+    val cleaned = actionCalibrations.filterKeys { it in validById }
+    return if (cleaned.size == actionCalibrations.size) this else copy(actionCalibrations = cleaned)
+}
+
+

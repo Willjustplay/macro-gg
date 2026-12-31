@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Rect
@@ -29,15 +30,20 @@ import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.CheckBox
+import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
+import com.example.data.ActionCalibrationKind
+import com.example.data.ActionCalibrationOverride
+import com.example.data.ActionCalibrationSupport
 import com.example.data.DeviceScreenCalibration
 import com.example.data.ResolutionScaleMode
 import com.example.data.ResolutionScaler
+import com.example.vision.TextConditionEvaluator
 import com.willjustplay.wjustplayer.R
 import com.willjustplay.wjustplayer.data.PlayerStore
 import com.willjustplay.wjustplayer.ui.PlayerMainActivity
@@ -85,6 +91,8 @@ class PlayerOverlayService : Service() {
     private var calibrationPanelView: View? = null
     private var calibrationAreaView: PlayerCalibrationAreaView? = null
     private var calibrationReopenPanel: Boolean = false
+    private var actionCropView: PlayerActionCropView? = null
+    private var actionCropScreenshot: Bitmap? = null
 
     private var isOverlayHidden = false
     private var screenWidth = 1080
@@ -123,8 +131,30 @@ class PlayerOverlayService : Service() {
             observeCoordinator()
             PlayerCoordinator.setOverlayActive(true)
         }
-        if (intent?.action == ACTION_OPEN_CALIBRATION) {
-            mainHandler.postDelayed({ launchCalibrationAreaPicker(reopenPanel = false) }, 180L)
+        when (intent?.action) {
+            ACTION_OPEN_CALIBRATION -> {
+                mainHandler.postDelayed({ launchCalibrationAreaPicker(reopenPanel = false) }, 180L)
+            }
+            ACTION_CALIBRATE_ACTION_IMAGE -> {
+                val storageKey = intent.getStringExtra(EXTRA_CAL_STORAGE_KEY).orEmpty()
+                val label = intent.getStringExtra(EXTRA_CAL_LABEL).orEmpty()
+                if (storageKey.isNotBlank()) {
+                    mainHandler.postDelayed(
+                        { launchActionCropOverlay(storageKey, label, isImageCrop = true, reopenPanel = false) },
+                        180L
+                    )
+                }
+            }
+            ACTION_CALIBRATE_ACTION_REGION -> {
+                val storageKey = intent.getStringExtra(EXTRA_CAL_STORAGE_KEY).orEmpty()
+                val label = intent.getStringExtra(EXTRA_CAL_LABEL).orEmpty()
+                if (storageKey.isNotBlank()) {
+                    mainHandler.postDelayed(
+                        { launchActionCropOverlay(storageKey, label, isImageCrop = false, reopenPanel = false) },
+                        180L
+                    )
+                }
+            }
         }
         return START_STICKY
     }
@@ -158,6 +188,7 @@ class PlayerOverlayService : Service() {
         PlayerCoordinator.setAfkBlackScreenActive(false)
         afkController?.dismiss()
         afkController = null
+        dismissActionCropOverlay()
         dismissCalibrationAreaPicker()
         dismissCalibrationPanel()
         serviceScope.cancel()
@@ -850,9 +881,15 @@ class PlayerOverlayService : Service() {
             }
         }
         serviceScope.launch {
-            PlayerStore.get(this@PlayerOverlayService).screenCalibration.collectLatest { cal ->
+            val st = PlayerStore.get(this@PlayerOverlayService)
+            kotlinx.coroutines.flow.combine(
+                st.screenCalibration,
+                st.actionCalibrations
+            ) { cal, actionCals ->
+                cal.hasActiveAdjustment || actionCals.values.any { it.enabled && it.hasAnyOverride() }
+            }.collectLatest { active ->
                 (calibrationBtn?.background as? GradientDrawable)?.setColor(
-                    Color.parseColor(if (cal.hasActiveAdjustment) "#0891B2" else "#1E293B")
+                    Color.parseColor(if (active) "#0891B2" else "#1E293B")
                 )
             }
         }
@@ -1102,7 +1139,194 @@ class PlayerOverlayService : Service() {
         })
         body.addView(toolRow)
 
-        val maxH = (screenHeight * 0.68f).toInt().coerceIn(dp(220), dp(420))
+        val playerStore = PlayerStore.get(this)
+        val calRootMacro = activeMacro
+            ?: playerStore.macros.value.firstOrNull { !it.isPassive }
+            ?: playerStore.macros.value.firstOrNull()
+        val calibratableItems = if (calRootMacro != null) {
+            ActionCalibrationSupport.collectCalibratableItems(calRootMacro, playerStore.macros.value)
+        } else {
+            emptyList()
+        }
+        val hasEditableNumberInput = calibratableItems.any {
+            it.kind == ActionCalibrationKind.NUMBER && it.supportsNumberEdit && it.spec.allowEditNumber
+        }
+
+        if (calibratableItems.isNotEmpty()) {
+            body.addView(View(this).apply {
+                setBackgroundColor(Color.parseColor("#1E293B"))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    dp(1).coerceAtLeast(1)
+                ).apply {
+                    topMargin = dp(6)
+                    bottomMargin = dp(6)
+                }
+            })
+            body.addView(TextView(this).apply {
+                text = "🎯 Kalibrasi Aksi (${calibratableItems.size})"
+                setTextColor(Color.parseColor("#22D3EE"))
+                textSize = 11.2f
+                typeface = Typeface.DEFAULT_BOLD
+            })
+            body.addView(TextView(this).apply {
+                text = "Hanya aksi Gambar & Angka (OCR) yang diizinkan pembuat .wjm. Disimpan lokal di HP ini."
+                setTextColor(Color.parseColor("#94A3B8"))
+                textSize = 9.5f
+                setPadding(0, dp(1), 0, dp(5))
+            })
+
+            for (item in calibratableItems) {
+                val existing = playerStore.getActionCalibration(item.storageKey)
+                val hasOverride = existing?.hasAnyOverride() == true
+                val accentHex = if (item.kind == ActionCalibrationKind.IMAGE) "#06B6D4" else "#F59E0B"
+                val card = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(8), dp(6), dp(8), dp(6))
+                    background = GradientDrawable().apply {
+                        setColor(Color.parseColor("#111C33"))
+                        cornerRadius = dp(10).toFloat()
+                        setStroke(dp(1), Color.parseColor(if (hasOverride && existing?.enabled == true) accentHex else "#334155"))
+                    }
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = dp(6) }
+                }
+
+                val titleRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                val icon = if (item.kind == ActionCalibrationKind.IMAGE) "🖼" else "🔢"
+                titleRow.addView(TextView(this).apply {
+                    text = "$icon ${item.displayLabel}"
+                    setTextColor(Color.WHITE)
+                    textSize = 10.8f
+                    typeface = Typeface.DEFAULT_BOLD
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                if (hasOverride) {
+                    titleRow.addView(CheckBox(this).apply {
+                        text = if (existing?.enabled == true) "ON" else "OFF"
+                        isChecked = existing?.enabled == true
+                        setTextColor(Color.parseColor(if (isChecked) "#34D399" else "#94A3B8"))
+                        textSize = 9.8f
+                        setOnCheckedChangeListener { _, checked ->
+                            playerStore.setActionCalibrationEnabled(item.storageKey, checked)
+                            showCalibrationPanel()
+                        }
+                    })
+                }
+                card.addView(titleRow)
+
+                val statusParts = buildList {
+                    if (calRootMacro != null && item.macroId != calRootMacro.id) add("Macro: ${item.macroName}")
+                    if (existing == null || !existing.hasAnyOverride()) {
+                        add("Bawaan .wjm")
+                    } else {
+                        if (!existing.enabled) add("Nonaktif (pakai bawaan)")
+                        if (existing.hasImageOverride()) add("Gambar lokal")
+                        if (existing.hasNumberOverride()) {
+                            val n = existing.targetNumber!!
+                            val ns = if (n == n.toLong().toDouble()) n.toLong().toString()
+                            else java.math.BigDecimal.valueOf(n).stripTrailingZeros().toPlainString()
+                            add("Angka ${item.compareMode?.shortLabel.orEmpty()} $ns")
+                        }
+                        if (existing.fullScreenRegionOverride) add("Area: Layar Penuh")
+                        else if (existing.region != null) add("Area: ${existing.region!!.width}×${existing.region!!.height}")
+                    }
+                }
+                card.addView(TextView(this).apply {
+                    text = statusParts.joinToString(" • ")
+                    setTextColor(Color.parseColor(if (hasOverride && existing?.enabled == true) "#7DD3FC" else "#94A3B8"))
+                    textSize = 9.5f
+                    setPadding(0, dp(2), 0, dp(4))
+                })
+
+                if (item.kind == ActionCalibrationKind.NUMBER && item.supportsNumberEdit && item.spec.allowEditNumber) {
+                    val numRow = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { bottomMargin = dp(4) }
+                    }
+                    val curVal = existing?.targetNumber ?: item.defaultTargetNumber ?: 0.0
+                    val numText = if (curVal == curVal.toLong().toDouble()) curVal.toLong().toString()
+                    else java.math.BigDecimal.valueOf(curVal).stripTrailingZeros().toPlainString()
+                    val numEt = EditText(this).apply {
+                        hint = "Nilai (${item.compareMode?.shortLabel ?: "="}), cth 500K"
+                        setText(numText)
+                        setTextColor(Color.WHITE)
+                        setHintTextColor(Color.parseColor("#64748B"))
+                        textSize = 10.8f
+                        isSingleLine = true
+                        setPadding(dp(8), dp(4), dp(8), dp(4))
+                        background = GradientDrawable().apply {
+                            setColor(Color.parseColor("#0A1020"))
+                            cornerRadius = dp(7).toFloat()
+                            setStroke(dp(1), Color.parseColor("#334155"))
+                        }
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                            marginEnd = dp(4)
+                        }
+                    }
+                    numRow.addView(numEt)
+                    numRow.addView(miniBtn("Simpan", "#0D9488", marginEndDp = 0) {
+                        val parsed = TextConditionEvaluator.parseSmartNumber(numEt.text.toString())
+                        if (parsed == null) {
+                            Toast.makeText(this, "Angka tidak valid (cth: 500000 / 500K)", Toast.LENGTH_SHORT).show()
+                        } else {
+                            val cur = playerStore.getActionCalibration(item.storageKey) ?: ActionCalibrationOverride()
+                            playerStore.saveActionCalibration(
+                                item.storageKey,
+                                cur.copy(
+                                    enabled = true,
+                                    screenWidth = if (cur.screenWidth > 0) cur.screenWidth else screenWidth,
+                                    screenHeight = if (cur.screenHeight > 0) cur.screenHeight else screenHeight,
+                                    targetNumber = parsed
+                                )
+                            )
+                            PlayerSafeLogBus.info("Kalibrasi angka '${item.displayLabel}' disimpan.")
+                            Toast.makeText(this, "Nilai '${item.displayLabel}' dikalibrasi.", Toast.LENGTH_SHORT).show()
+                            showCalibrationPanel()
+                        }
+                    })
+                    card.addView(numRow)
+                }
+
+                val actionBtns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                if (item.kind == ActionCalibrationKind.IMAGE && item.spec.allowReplaceImage) {
+                    actionBtns.addView(miniBtn("✂ Ganti Gambar", "#0891B2", marginEndDp = 4) {
+                        PlayerCoordinator.updateDeviceCalibration(draft.sanitized())
+                        dismissCalibrationPanel()
+                        launchActionCropOverlay(item.storageKey, item.displayLabel, isImageCrop = true, reopenPanel = true)
+                    })
+                }
+                if (item.spec.allowAdjustRegion) {
+                    val regLabel = if (item.kind == ActionCalibrationKind.IMAGE) "📐 Area" else "📐 Area OCR"
+                    actionBtns.addView(miniBtn(regLabel, "#0284C7", marginEndDp = 4) {
+                        PlayerCoordinator.updateDeviceCalibration(draft.sanitized())
+                        dismissCalibrationPanel()
+                        launchActionCropOverlay(item.storageKey, item.displayLabel, isImageCrop = false, reopenPanel = true)
+                    })
+                }
+                if (hasOverride) {
+                    actionBtns.addView(miniBtn("Reset", "#475569", marginEndDp = 0) {
+                        playerStore.resetActionCalibration(item.storageKey)
+                        PlayerSafeLogBus.info("Kalibrasi '${item.displayLabel}' direset ke bawaan .wjm.")
+                        Toast.makeText(this, "Kalibrasi '${item.displayLabel}' direset.", Toast.LENGTH_SHORT).show()
+                        showCalibrationPanel()
+                    })
+                }
+                card.addView(actionBtns)
+                body.addView(card)
+            }
+        }
+
+        val maxH = (screenHeight * 0.68f).toInt().coerceIn(dp(220), dp(460))
         root.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, maxH))
 
         val footer = LinearLayout(this).apply {
@@ -1117,13 +1341,13 @@ class PlayerOverlayService : Service() {
             draft = DeviceScreenCalibration()
             PlayerCoordinator.updateDeviceCalibration(draft)
             refreshUi()
-            Toast.makeText(this, "Kalibrasi direset.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Kalibrasi layar direset.", Toast.LENGTH_SHORT).show()
         })
         footer.addView(miniBtn("Simpan", "#0D9488", marginEndDp = 0) {
             val saved = PlayerCoordinator.updateDeviceCalibration(draft.sanitized())
             Toast.makeText(
                 this,
-                if (saved.hasActiveAdjustment) "Kalibrasi disimpan: ${saved.describe()}" else "Kalibrasi dimatikan.",
+                if (saved.hasActiveAdjustment) "Kalibrasi disimpan: ${saved.describe()}" else "Kalibrasi layar dimatikan.",
                 Toast.LENGTH_SHORT
             ).show()
             dismissCalibrationPanel()
@@ -1132,16 +1356,25 @@ class PlayerOverlayService : Service() {
 
         refreshUi()
 
-        val panelW = minOf(dp(310), (screenWidth - dp(24)).coerceAtLeast(dp(220)))
+        val panelW = minOf(dp(320), (screenWidth - dp(24)).coerceAtLeast(dp(220)))
+        val winFlags = if (hasEditableNumberInput) {
+            WindowManager.LayoutParams.FLAG_DIM_BEHIND
+        } else {
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_DIM_BEHIND
+        }
         val params = WindowManager.LayoutParams(
             panelW,
             WindowManager.LayoutParams.WRAP_CONTENT,
             overlayType(),
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_DIM_BEHIND,
+            winFlags,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.CENTER
             dimAmount = 0.45f
+            if (hasEditableNumberInput) {
+                @Suppress("DEPRECATION")
+                softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+            }
         }
         if (safeAddView(root, params)) {
             calibrationPanelView = root
@@ -1220,6 +1453,143 @@ class PlayerOverlayService : Service() {
         }
     }
 
+    private fun launchActionCropOverlay(
+        storageKey: String,
+        label: String,
+        isImageCrop: Boolean,
+        reopenPanel: Boolean
+    ) {
+        dismissActionCropOverlay()
+        dismissCalibrationAreaPicker()
+        dismissCalibrationPanel()
+        if (isOverlayHidden) exitHideButtonsMode()
+        refreshScreenSize()
+
+        if (isImageCrop && !PlayerScreenCaptureService.isCapturing.value) {
+            Toast.makeText(this, "Izinkan tangkap layar untuk crop gambar kalibrasi.", Toast.LENGTH_SHORT).show()
+            PlayerScreenCapturePermissionActivity.request(this) {
+                mainHandler.post {
+                    launchActionCropOverlay(storageKey, label, isImageCrop = true, reopenPanel = reopenPanel)
+                }
+            }
+            return
+        }
+
+        val playerStore = PlayerStore.get(this)
+        val existing = playerStore.getActionCalibration(storageKey)
+
+        fun showOverlayWith(snapshot: Bitmap?) {
+            actionCropScreenshot = snapshot
+            val capW = snapshot?.width?.takeIf { it > 16 } ?: screenWidth
+            val capH = snapshot?.height?.takeIf { it > 16 } ?: screenHeight
+            val overlay = PlayerActionCropView(
+                context = this,
+                titleLabel = label,
+                screenWidth = screenWidth,
+                screenHeight = screenHeight,
+                screenshot = snapshot,
+                initialRegion = if (!isImageCrop) existing?.scaledRegionFor(screenWidth, screenHeight) else null,
+                onSaveImage = { cropped, rect ->
+                    playerStore.saveActionCalibrationImage(
+                        storageKey = storageKey,
+                        bitmap = cropped,
+                        screenWidth = capW,
+                        screenHeight = capH
+                    )
+                    cropped.recycle()
+                    val title = label.ifBlank { "Aksi" }
+                    PlayerSafeLogBus.info("Gambar kalibrasi '$title' disimpan (${rect.width}×${rect.height}).")
+                    Toast.makeText(this, "🎯 Gambar '$title' disimpan (${rect.width}×${rect.height})", Toast.LENGTH_SHORT).show()
+                    dismissActionCropOverlay()
+                    if (reopenPanel) mainHandler.postDelayed({ showCalibrationPanel() }, 120L)
+                },
+                onSaveRegion = { pickedRegion ->
+                    val cur = playerStore.getActionCalibration(storageKey) ?: ActionCalibrationOverride()
+                    playerStore.saveActionCalibration(
+                        storageKey = storageKey,
+                        override = cur.copy(
+                            enabled = true,
+                            screenWidth = screenWidth,
+                            screenHeight = screenHeight,
+                            region = pickedRegion,
+                            fullScreenRegionOverride = pickedRegion == null
+                        )
+                    )
+                    val title = label.ifBlank { "Aksi" }
+                    val msg = if (pickedRegion == null) {
+                        "Area '$title' diatur ke Layar Penuh"
+                    } else {
+                        "Area '$title' disimpan (${pickedRegion.width}×${pickedRegion.height})"
+                    }
+                    PlayerSafeLogBus.info(msg)
+                    Toast.makeText(this, "🎯 $msg", Toast.LENGTH_SHORT).show()
+                    dismissActionCropOverlay()
+                    if (reopenPanel) mainHandler.postDelayed({ showCalibrationPanel() }, 120L)
+                },
+                onCancel = {
+                    dismissActionCropOverlay()
+                    if (reopenPanel) mainHandler.postDelayed({ showCalibrationPanel() }, 120L)
+                }
+            )
+
+            val params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                overlayType(),
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
+            ).also { applyFullScreenCutout(it) }
+
+            controlBarView?.visibility = View.INVISIBLE
+            logOverlayView?.visibility = View.INVISIBLE
+            if (safeAddView(overlay, params)) {
+                actionCropView = overlay
+            } else {
+                dismissActionCropOverlay()
+            }
+        }
+
+        if (!isImageCrop) {
+            showOverlayWith(null)
+            return
+        }
+
+        // Hide overlay chrome briefly so the screenshot contains ONLY the live game screen
+        controlBarView?.visibility = View.INVISIBLE
+        logOverlayView?.visibility = View.INVISIBLE
+        serviceScope.launch {
+            delay(150L)
+            val snapshot = withContext(Dispatchers.Default) {
+                PlayerScreenCaptureService.captureBitmapCopy()
+            }
+            if (snapshot == null) {
+                if (!isOverlayHidden && afkController?.isShowing != true) {
+                    controlBarView?.visibility = View.VISIBLE
+                    logOverlayView?.visibility = View.VISIBLE
+                }
+                Toast.makeText(this@PlayerOverlayService, "Gagal mengambil tangkapan layar. Coba lagi.", Toast.LENGTH_SHORT).show()
+                if (reopenPanel) mainHandler.postDelayed({ showCalibrationPanel() }, 120L)
+                return@launch
+            }
+            showOverlayWith(snapshot)
+        }
+    }
+
+    private fun dismissActionCropOverlay() {
+        removeViewSafe(actionCropView)
+        actionCropView = null
+        actionCropScreenshot?.let { bmp ->
+            if (!bmp.isRecycled) runCatching { bmp.recycle() }
+        }
+        actionCropScreenshot = null
+        if (!isOverlayHidden && afkController?.isShowing != true) {
+            controlBarView?.visibility = View.VISIBLE
+            logOverlayView?.visibility = View.VISIBLE
+        }
+    }
+
     private data class PassThroughState(
         val view: View,
         val origFlags: Int,
@@ -1281,6 +1651,10 @@ class PlayerOverlayService : Service() {
         const val ACTION_START = "com.willjustplay.wjustplayer.action.START_OVERLAY"
         const val ACTION_STOP = "com.willjustplay.wjustplayer.action.STOP_OVERLAY"
         const val ACTION_OPEN_CALIBRATION = "com.willjustplay.wjustplayer.action.OPEN_CALIBRATION"
+        const val ACTION_CALIBRATE_ACTION_IMAGE = "com.willjustplay.wjustplayer.action.CALIBRATE_ACTION_IMAGE"
+        const val ACTION_CALIBRATE_ACTION_REGION = "com.willjustplay.wjustplayer.action.CALIBRATE_ACTION_REGION"
+        const val EXTRA_CAL_STORAGE_KEY = "cal_storage_key"
+        const val EXTRA_CAL_LABEL = "cal_label"
 
         @Volatile
         private var activeInstance: PlayerOverlayService? = null
@@ -1330,6 +1704,26 @@ class PlayerOverlayService : Service() {
         fun openCalibration(context: Context) {
             val intent = Intent(context, PlayerOverlayService::class.java).apply {
                 action = ACTION_OPEN_CALIBRATION
+            }
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            }
+        }
+
+        fun openActionCalibration(
+            context: Context,
+            storageKey: String,
+            label: String,
+            isImageCrop: Boolean
+        ) {
+            val intent = Intent(context, PlayerOverlayService::class.java).apply {
+                action = if (isImageCrop) ACTION_CALIBRATE_ACTION_IMAGE else ACTION_CALIBRATE_ACTION_REGION
+                putExtra(EXTRA_CAL_STORAGE_KEY, storageKey)
+                putExtra(EXTRA_CAL_LABEL, label)
             }
             runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

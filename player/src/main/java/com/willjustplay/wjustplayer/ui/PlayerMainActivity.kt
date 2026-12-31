@@ -117,6 +117,7 @@ private fun WjustPlayerApp(
     val macroSets by viewModel.macroSets.collectAsStateWithLifecycle()
     val accountsByKey by viewModel.accountsByKey.collectAsStateWithLifecycle()
     val screenCalibration by viewModel.screenCalibration.collectAsStateWithLifecycle()
+    val actionCalibrations by viewModel.actionCalibrations.collectAsStateWithLifecycle()
     val permissions by viewModel.permissions.collectAsStateWithLifecycle()
     val incomingUri by incomingUriFlow.collectAsStateWithLifecycle()
 
@@ -135,6 +136,7 @@ private fun WjustPlayerApp(
     var showStatsAndNotifySheet by remember { mutableStateOf(false) }
     var showAfkAndScheduleSheet by remember { mutableStateOf(false) }
     var showCalibrationSheet by remember { mutableStateOf(false) }
+    var calibrationTargetMacroId by remember { mutableStateOf<String?>(null) }
     var managingAccountsMacro by remember { mutableStateOf<Macro?>(null) }
     var localWjmFiles by remember { mutableStateOf<List<PlayerStorageHelper.LocalWjmEntry>>(emptyList()) }
     var loadingLocalFiles by remember { mutableStateOf(false) }
@@ -310,6 +312,16 @@ private fun WjustPlayerApp(
         PlayerOverlayService.openCalibration(context)
     }
 
+    fun launchActionCalibrationOverlay(storageKey: String, label: String, isImageCrop: Boolean) {
+        if (!Settings.canDrawOverlays(context)) {
+            scope.launch { snackbarHostState.showSnackbar("Aktifkan izin Overlay terlebih dahulu.") }
+            requestOverlayPermission()
+            return
+        }
+        (context as? Activity)?.moveTaskToBack(true)
+        PlayerOverlayService.openActionCalibration(context, storageKey, label, isImageCrop)
+    }
+
     fun launchMacro(m: Macro) {
         val parentSet = if (m.setId.isBlank()) null else macroSets.firstOrNull { it.id == m.setId }
         val denial = MacroSecurity.checkDirectRun(m, viewModel.effectiveNowMs(), parentSet)
@@ -403,6 +415,7 @@ private fun WjustPlayerApp(
                         activeMacroId = activeMacro?.id.orEmpty(),
                         nowMs = viewModel.effectiveNowMs(),
                         screenCalibration = screenCalibration,
+                        actionCalibrations = actionCalibrations,
                         resolveLogoPath = viewModel::macroIconPath,
                         accountKeyFor = viewModel::accountKeyFor,
                         onOpenAccessibility = {
@@ -440,7 +453,14 @@ private fun WjustPlayerApp(
                         onDeleteMacroSet = viewModel::deleteMacroSet,
                         onOpenStatsAndNotify = { showStatsAndNotifySheet = true },
                         onOpenAfkAndSchedule = { showAfkAndScheduleSheet = true },
-                        onOpenCalibration = { showCalibrationSheet = true }
+                        onOpenCalibration = {
+                            calibrationTargetMacroId = null
+                            showCalibrationSheet = true
+                        },
+                        onOpenActionCalibration = { target ->
+                            calibrationTargetMacroId = target.id
+                            showCalibrationSheet = true
+                        }
                     )
                     PlayerTab.LOGS -> PlayerLogScreen(
                         logs = logs,
@@ -452,21 +472,58 @@ private fun WjustPlayerApp(
 
         if (showCalibrationSheet) {
             val (calSw, calSh) = screenMetrics()
+            val targetMacro = calibrationTargetMacroId?.let { id -> macros.firstOrNull { it.id == id } }
+                ?: activeMacro
+                ?: macros.firstOrNull { !it.isPassive }
+                ?: macros.firstOrNull()
+            val calibratableItems = remember(targetMacro, macros) {
+                if (targetMacro != null) {
+                    com.example.data.ActionCalibrationSupport.collectCalibratableItems(targetMacro, macros)
+                } else emptyList()
+            }
             PlayerCalibrationSheet(
                 calibration = screenCalibration,
-                activeMacro = activeMacro ?: macros.firstOrNull { !it.isPassive },
+                activeMacro = targetMacro,
                 screenW = calSw,
                 screenH = calSh,
+                calibratableItems = calibratableItems,
+                actionCalibrations = actionCalibrations,
                 onSave = { cal ->
                     viewModel.saveScreenCalibration(cal)
                     showCalibrationSheet = false
+                    calibrationTargetMacroId = null
                 },
                 onLaunchVisualCalibration = {
                     showCalibrationSheet = false
+                    calibrationTargetMacroId = null
                     launchVisualCalibration()
                 },
                 onDetectNotchInsets = ::readSystemBarInsets,
-                onDismiss = { showCalibrationSheet = false }
+                onSaveActionCalibrationNumber = { key, label, num ->
+                    viewModel.saveActionCalibrationNumber(key, label, num, calSw, calSh)
+                },
+                onToggleActionCalibration = { key, enabled ->
+                    viewModel.setActionCalibrationEnabled(key, enabled)
+                },
+                onResetActionCalibration = { key, label ->
+                    viewModel.resetActionCalibration(key, label)
+                },
+                onLaunchActionCrop = { key, label ->
+                    showCalibrationSheet = false
+                    calibrationTargetMacroId = null
+                    targetMacro?.let { PlayerCoordinator.selectMacro(it) }
+                    launchActionCalibrationOverlay(key, label, isImageCrop = true)
+                },
+                onLaunchActionRegion = { key, label ->
+                    showCalibrationSheet = false
+                    calibrationTargetMacroId = null
+                    targetMacro?.let { PlayerCoordinator.selectMacro(it) }
+                    launchActionCalibrationOverlay(key, label, isImageCrop = false)
+                },
+                onDismiss = {
+                    showCalibrationSheet = false
+                    calibrationTargetMacroId = null
+                }
             )
         }
 

@@ -78,10 +78,21 @@ object MacroBundleCodec {
         return result
     }
 
-    /** Strips personal account credentials before portable .zip/.wjm export while preserving reusable switchActions. */
-    private fun Macro.sanitizedForPortableExport(): Macro =
-        if (accountSwitch.accounts.isEmpty() && accountSwitch.lastAccountId.isBlank()) this
-        else copy(accountSwitch = accountSwitch.copy(accounts = emptyList(), lastAccountId = ""))
+    /** Strips personal account credentials before portable .zip/.wjm export and stamps stable calibration keys. */
+    private fun Macro.sanitizedForPortableExport(): Macro {
+        val cleanAccount = if (accountSwitch.accounts.isEmpty() && accountSwitch.lastAccountId.isBlank()) {
+            this
+        } else {
+            copy(accountSwitch = accountSwitch.copy(accounts = emptyList(), lastAccountId = ""))
+        }
+        if (cleanAccount.actionCalibrations.isEmpty()) return cleanAccount
+        val stampedCal = LinkedHashMap<String, ActionCalibrationSpec>(cleanAccount.actionCalibrations.size)
+        for ((actionId, spec) in cleanAccount.actionCalibrations) {
+            if (!spec.enabled) continue
+            stampedCal[actionId] = spec.copy(stableKey = spec.effectiveStableKey(actionId))
+        }
+        return cleanAccount.copy(actionCalibrations = stampedCal)
+    }
 
     /**
      * Writes a portable .zip containing:
@@ -548,6 +559,16 @@ object MacroBundleCodec {
             }
             out
         }
+        val remappedActionCalibrations = if (macro.actionCalibrations.isEmpty()) {
+            emptyMap()
+        } else {
+            val out = LinkedHashMap<String, ActionCalibrationSpec>(macro.actionCalibrations.size)
+            for ((oldActionId, spec) in macro.actionCalibrations) {
+                val mappedId = actionIdMap[oldActionId] ?: oldActionId
+                out[mappedId] = spec.copy(stableKey = spec.effectiveStableKey(oldActionId))
+            }
+            out
+        }
         return macro.copy(
             id = newMacroId,
             originId = macro.originId.ifBlank { macro.id },
@@ -558,7 +579,8 @@ object MacroBundleCodec {
             accountSwitch = macro.accountSwitch.copy(
                 switchActions = remapList(macro.accountSwitch.switchActions)
             ),
-            actionRemoteControls = remappedRemoteControls
+            actionRemoteControls = remappedRemoteControls,
+            actionCalibrations = remappedActionCalibrations
         )
     }
 

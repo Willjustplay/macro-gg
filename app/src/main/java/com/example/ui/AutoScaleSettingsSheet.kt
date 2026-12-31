@@ -41,17 +41,22 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.height
+import androidx.compose.ui.graphics.Color
+import com.example.data.ActionCalibrationKind
+import com.example.data.ActionCalibrationOverride
+import com.example.data.CalibratableActionItem
 import com.example.data.DeviceScreenCalibration
 import com.example.data.Macro
 import com.example.data.ResolutionScaleMode
 import com.example.data.ResolutionScaler
+import com.example.vision.TextConditionEvaluator
 import kotlin.math.roundToInt
 
 /**
  * Dedicated passwordless Auto-Scale Resolusi Layar + Per-Device Local Calibration bottom sheet.
  * Accessible from the macro list even when [Macro.isLocked] is true so users on ANY device
- * (Phones 16:9..21:9, Tablets 16:10/4:3, Foldables, Emulators, CloudPhones) can adapt scaling
- * and calibrate notch/offset/scale freely without unlocking the macro's actions.
+ * (Phones 16:9..21:9, Tablets 16:10/4:3, Foldables, Emulators, CloudPhones) can adapt scaling,
+ * calibrate notch/offset/scale, and recalibrate creator-approved Image/Number actions freely.
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -60,10 +65,17 @@ fun AutoScaleSettingsSheet(
     screenW: Int,
     screenH: Int,
     calibration: DeviceScreenCalibration = DeviceScreenCalibration(),
+    calibratableItems: List<CalibratableActionItem> = emptyList(),
+    actionCalibrations: Map<String, ActionCalibrationOverride> = emptyMap(),
     onSave: (autoScale: Boolean, sourceWidth: Int, sourceHeight: Int, scaleMode: ResolutionScaleMode) -> Unit,
     onSaveCalibration: (DeviceScreenCalibration) -> Unit = {},
     onLaunchVisualCalibration: (() -> Unit)? = null,
     onDetectNotchInsets: (() -> IntArray)? = null,
+    onSaveActionCalibrationNumber: (storageKey: String, label: String, number: Double) -> Unit = { _, _, _ -> },
+    onToggleActionCalibration: (storageKey: String, enabled: Boolean) -> Unit = { _, _ -> },
+    onResetActionCalibration: (storageKey: String, label: String) -> Unit = { _, _ -> },
+    onLaunchActionCrop: ((storageKey: String, label: String) -> Unit)? = null,
+    onLaunchActionRegion: ((storageKey: String, label: String) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     var autoScale by remember(macro.id) { mutableStateOf(macro.autoScaleResolution) }
@@ -137,6 +149,19 @@ fun AutoScaleSettingsSheet(
                     }
                 }
             )
+
+            if (calibratableItems.isNotEmpty()) {
+                ActionCalibrationSectionBlock(
+                    rootMacroId = macro.id,
+                    items = calibratableItems,
+                    overrides = actionCalibrations,
+                    onSaveNumber = onSaveActionCalibrationNumber,
+                    onToggleEnabled = onToggleActionCalibration,
+                    onReset = onResetActionCalibration,
+                    onLaunchCrop = onLaunchActionCrop,
+                    onLaunchRegion = onLaunchActionRegion
+                )
+            }
 
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f)) { Text("Batal") }
@@ -506,3 +531,186 @@ internal fun AutoScaleControlsBlock(
         }
     }
 }
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun ActionCalibrationSectionBlock(
+    rootMacroId: String,
+    items: List<CalibratableActionItem>,
+    overrides: Map<String, ActionCalibrationOverride>,
+    onSaveNumber: (storageKey: String, label: String, number: Double) -> Unit,
+    onToggleEnabled: (storageKey: String, enabled: Boolean) -> Unit,
+    onReset: (storageKey: String, label: String) -> Unit,
+    onLaunchCrop: ((storageKey: String, label: String) -> Unit)? = null,
+    onLaunchRegion: ((storageKey: String, label: String) -> Unit)? = null
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+        border = BorderStroke(1.dp, Color(0xFF06B6D4).copy(alpha = 0.55f))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    "🎯 Kalibrasi Aksi (${items.size})",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = Color(0xFF06B6D4)
+                )
+                Text(
+                    "Hanya aksi Gambar & Angka (OCR) yang diizinkan pembuat. Disimpan lokal di perangkat ini tanpa mengubah macro terkunci / .wjm.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            items.forEach { item ->
+                val ov = overrides[item.storageKey]
+                val hasOverride = ov?.hasAnyOverride() == true
+                val accent = if (item.kind == ActionCalibrationKind.IMAGE) Color(0xFF06B6D4) else Color(0xFFF59E0B)
+                val defaultNumStr = (ov?.targetNumber ?: item.defaultTargetNumber)?.let { n ->
+                    if (n == n.toLong().toDouble()) n.toLong().toString()
+                    else java.math.BigDecimal.valueOf(n).stripTrailingZeros().toPlainString()
+                }.orEmpty()
+                var numInput by remember(item.storageKey, ov?.targetNumber) { mutableStateOf(defaultNumStr) }
+                var numError by remember(item.storageKey) { mutableStateOf<String?>(null) }
+
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(
+                        1.dp,
+                        if (hasOverride && ov?.enabled == true) accent.copy(alpha = 0.7f)
+                        else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+                    )
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                                val icon = if (item.kind == ActionCalibrationKind.IMAGE) "🖼" else "🔢"
+                                Text(
+                                    text = "$icon ${item.displayLabel}",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                val statusParts = buildList {
+                                    if (item.macroId != rootMacroId) add("Macro: ${item.macroName}")
+                                    if (ov == null || !ov.hasAnyOverride()) {
+                                        add("Bawaan macro")
+                                    } else {
+                                        if (!ov.enabled) add("Nonaktif (pakai bawaan)")
+                                        if (ov.hasImageOverride()) add("Gambar lokal")
+                                        if (ov.hasNumberOverride()) {
+                                            val n = ov.targetNumber!!
+                                            val ns = if (n == n.toLong().toDouble()) n.toLong().toString()
+                                            else java.math.BigDecimal.valueOf(n).stripTrailingZeros().toPlainString()
+                                            add("Angka ${item.compareMode?.shortLabel.orEmpty()} $ns")
+                                        }
+                                        if (ov.fullScreenRegionOverride) add("Area: Layar Penuh")
+                                        else if (ov.region != null) add("Area: ${ov.region!!.width}×${ov.region!!.height}")
+                                    }
+                                }
+                                Text(
+                                    text = statusParts.joinToString(" • "),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (hasOverride && ov?.enabled == true) accent else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (hasOverride) {
+                                Switch(
+                                    checked = ov?.enabled == true,
+                                    onCheckedChange = { onToggleEnabled(item.storageKey, it) }
+                                )
+                            }
+                        }
+
+                        if (item.kind == ActionCalibrationKind.NUMBER && item.supportsNumberEdit && item.spec.allowEditNumber) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedTextField(
+                                    value = numInput,
+                                    onValueChange = {
+                                        numInput = it
+                                        numError = null
+                                    },
+                                    label = { Text("Nilai (${item.compareMode?.shortLabel ?: "="})") },
+                                    placeholder = { Text("cth: 500000 atau 500K") },
+                                    isError = numError != null,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Button(
+                                    onClick = {
+                                        val parsed = TextConditionEvaluator.parseSmartNumber(numInput)
+                                        if (parsed == null) {
+                                            numError = "Angka tidak valid"
+                                        } else {
+                                            numError = null
+                                            onSaveNumber(item.storageKey, item.displayLabel, parsed)
+                                        }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                                ) {
+                                    Text("Simpan", style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+                            if (numError != null) {
+                                Text(
+                                    text = numError!!,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
+
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (item.kind == ActionCalibrationKind.IMAGE && item.spec.allowReplaceImage && onLaunchCrop != null) {
+                                Button(
+                                    onClick = { onLaunchCrop(item.storageKey, item.displayLabel) },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Text("✂ Ganti Gambar di Layar", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                            if (item.spec.allowAdjustRegion && onLaunchRegion != null) {
+                                OutlinedButton(
+                                    onClick = { onLaunchRegion(item.storageKey, item.displayLabel) },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    val regLabel = if (item.kind == ActionCalibrationKind.IMAGE) "📐 Pilih Area Scan" else "📐 Pilih Area OCR"
+                                    Text(regLabel, style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                            if (hasOverride) {
+                                OutlinedButton(
+                                    onClick = { onReset(item.storageKey, item.displayLabel) },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Text("Reset", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+

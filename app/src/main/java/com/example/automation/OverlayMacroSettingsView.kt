@@ -26,6 +26,10 @@ import com.example.data.AccountScrollDirection
 import com.example.data.AccountSwitchMethod
 import com.example.data.AccountTriggerMode
 import com.example.data.Action
+import com.example.data.ActionCalibrationKind
+import com.example.data.ActionCalibrationOverride
+import com.example.data.ActionCalibrationSpec
+import com.example.data.ActionCalibrationSupport
 import com.example.data.ActionKind
 import com.example.data.BannedImageMode
 import com.example.data.BranchNavigationMode
@@ -84,10 +88,13 @@ import com.example.data.isSwitchAccountAction
 import com.example.data.kind
 import com.example.data.moveActionToBranch
 import com.example.data.newId
+import com.example.data.pruneOrphanActionCalibrations
 import com.example.data.slots
 import com.example.data.summary
 import com.example.data.updateAnyAction
+import com.example.data.withActionCalibration
 import com.example.data.withActionRemoteControl
+import com.example.vision.TextConditionEvaluator
 import kotlin.math.roundToInt
 
 /**
@@ -136,6 +143,8 @@ class OverlayMacroSettingsView(
     private val onPickCalibrationArea: () -> Unit = {},
     private val onDetectNotchInsets: () -> IntArray = { intArrayOf(0, 0, 0, 0) },
     private val onCalibrationChanged: (DeviceScreenCalibration) -> Unit = {},
+    private val onCalibrateActionImage: (storageKey: String, label: String) -> Unit = { _, _ -> },
+    private val onCalibrateActionRegion: (storageKey: String, label: String) -> Unit = { _, _ -> },
     private val onClose: () -> Unit
 ) : LinearLayout(context) {
 
@@ -328,6 +337,7 @@ class OverlayMacroSettingsView(
                 buildMacroSwitcherRow()
                 buildPassiveQuickControlsRow()
                 buildAutoScaleControls(standaloneSave = true)
+                buildLockedActionCalibrationSection()
             }
             buildLockedOverlayNotice()
             return
@@ -505,6 +515,163 @@ class OverlayMacroSettingsView(
         }
         hScroll.addView(row)
         bodyContainer.addView(hScroll)
+    }
+
+    private fun buildLockedActionCalibrationSection() {
+        val items = ActionCalibrationSupport.collectCalibratableItems(macro, store.macros.value)
+        if (items.isEmpty()) return
+
+        bodyContainer.addView(dividerLine())
+        bodyContainer.addView(sectionLabel("🎯 Kalibrasi Aksi (${items.size}) — Tanpa Sandi"))
+        bodyContainer.addView(TextView(context).apply {
+            text = "Hanya aksi Gambar & Angka (OCR) yang diizinkan pembuat. Disimpan lokal di HP ini."
+            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 10f
+            setPadding(0, 0, 0, dp(6))
+        })
+
+        for (item in items) {
+            val existing = store.getActionCalibration(item.storageKey)
+            val hasOverride = existing?.hasAnyOverride() == true
+            val accentHex = if (item.kind == ActionCalibrationKind.IMAGE) "#06B6D4" else "#F59E0B"
+            val card = LinearLayout(context).apply {
+                orientation = VERTICAL
+                setPadding(dp(8), dp(7), dp(8), dp(7))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#111C33"))
+                    cornerRadius = dp(10).toFloat()
+                    setStroke(dp(1), Color.parseColor(if (hasOverride && existing?.enabled == true) accentHex else "#334155"))
+                }
+                layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(6)
+                }
+            }
+
+            val titleRow = LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val icon = if (item.kind == ActionCalibrationKind.IMAGE) "🖼" else "🔢"
+            titleRow.addView(TextView(context).apply {
+                text = "$icon ${item.displayLabel}"
+                setTextColor(Color.WHITE)
+                textSize = 11.2f
+                typeface = Typeface.DEFAULT_BOLD
+                layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+            })
+            if (hasOverride) {
+                val toggle = CheckBox(context).apply {
+                    text = if (existing?.enabled == true) "ON" else "OFF"
+                    isChecked = existing?.enabled == true
+                    setTextColor(Color.parseColor(if (isChecked) "#34D399" else "#94A3B8"))
+                    textSize = 10.2f
+                    setOnCheckedChangeListener { _, checked ->
+                        store.setActionCalibrationEnabled(item.storageKey, checked)
+                        rebuildBody()
+                    }
+                }
+                titleRow.addView(toggle)
+            }
+            card.addView(titleRow)
+
+            val statusParts = buildList {
+                if (item.macroId != macro.id) add("Macro: ${item.macroName}")
+                if (existing == null || !existing.hasAnyOverride()) {
+                    add("Bawaan macro")
+                } else {
+                    if (!existing.enabled) add("Nonaktif (pakai bawaan)")
+                    if (existing.hasImageOverride()) add("Gambar lokal")
+                    if (existing.hasNumberOverride()) {
+                        val n = existing.targetNumber!!
+                        val ns = if (n == n.toLong().toDouble()) n.toLong().toString() else java.math.BigDecimal.valueOf(n).stripTrailingZeros().toPlainString()
+                        add("Angka: ${item.compareMode?.shortLabel.orEmpty()} $ns")
+                    }
+                    if (existing.fullScreenRegionOverride) add("Area: Layar Penuh")
+                    else if (existing.region != null) add("Area: ${existing.region!!.width}×${existing.region!!.height}")
+                }
+            }
+            card.addView(TextView(context).apply {
+                text = statusParts.joinToString(" • ")
+                setTextColor(Color.parseColor(if (hasOverride && existing?.enabled == true) "#7DD3FC" else "#94A3B8"))
+                textSize = 9.8f
+                setPadding(0, dp(2), 0, dp(5))
+            })
+
+            if (item.kind == ActionCalibrationKind.NUMBER && item.supportsNumberEdit && item.spec.allowEditNumber) {
+                val numRow = LinearLayout(context).apply {
+                    orientation = HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = dp(5)
+                    }
+                }
+                val currentNum = existing?.targetNumber ?: item.defaultTargetNumber ?: 0.0
+                val numText = if (currentNum == currentNum.toLong().toDouble()) {
+                    currentNum.toLong().toString()
+                } else {
+                    java.math.BigDecimal.valueOf(currentNum).stripTrailingZeros().toPlainString()
+                }
+                val numInput = EditText(context).apply {
+                    hint = "Nilai (${item.compareMode?.shortLabel ?: "="}), cth 500K"
+                    setText(numText)
+                    setTextColor(Color.WHITE)
+                    setHintTextColor(Color.parseColor("#64748B"))
+                    textSize = 11f
+                    isSingleLine = true
+                    setPadding(dp(8), dp(5), dp(8), dp(5))
+                    background = GradientDrawable().apply {
+                        setColor(Color.parseColor("#0A1020"))
+                        cornerRadius = dp(7).toFloat()
+                        setStroke(dp(1), Color.parseColor("#334155"))
+                    }
+                    layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(5) }
+                }
+                val saveNumBtn = makeBtn("Simpan", "#0D9488", marginEndDp = 0) {
+                    val parsed = TextConditionEvaluator.parseSmartNumber(numInput.text.toString())
+                    if (parsed == null) {
+                        Toast.makeText(context, "Angka tidak valid (contoh: 500000 atau 500K)", Toast.LENGTH_SHORT).show()
+                    } else {
+                        val cur = store.getActionCalibration(item.storageKey) ?: ActionCalibrationOverride()
+                        store.saveActionCalibration(
+                            item.storageKey,
+                            cur.copy(
+                                enabled = true,
+                                screenWidth = if (cur.screenWidth > 0) cur.screenWidth else screenW,
+                                screenHeight = if (cur.screenHeight > 0) cur.screenHeight else screenH,
+                                targetNumber = parsed
+                            )
+                        )
+                        Toast.makeText(context, "Nilai '${item.displayLabel}' dikalibrasi.", Toast.LENGTH_SHORT).show()
+                        rebuildBody()
+                    }
+                }
+                numRow.addView(numInput)
+                numRow.addView(saveNumBtn)
+                card.addView(numRow)
+            }
+
+            val btnRow = LinearLayout(context).apply { orientation = HORIZONTAL }
+            if (item.kind == ActionCalibrationKind.IMAGE && item.spec.allowReplaceImage) {
+                btnRow.addView(makeBtn("✂ Ganti Gambar", "#0891B2", marginEndDp = 4) {
+                    onCalibrateActionImage(item.storageKey, item.displayLabel)
+                })
+            }
+            if (item.spec.allowAdjustRegion) {
+                val regLbl = if (item.kind == ActionCalibrationKind.IMAGE) "📐 Area" else "📐 Area OCR"
+                btnRow.addView(makeBtn(regLbl, "#0284C7", marginEndDp = 4) {
+                    onCalibrateActionRegion(item.storageKey, item.displayLabel)
+                })
+            }
+            if (hasOverride) {
+                btnRow.addView(makeBtn("Reset", "#475569", marginEndDp = 0) {
+                    store.resetActionCalibration(item.storageKey)
+                    Toast.makeText(context, "Kalibrasi '${item.displayLabel}' direset.", Toast.LENGTH_SHORT).show()
+                    rebuildBody()
+                })
+            }
+            card.addView(btnRow)
+            bodyContainer.addView(card)
+        }
     }
 
     private fun buildLockedOverlayNotice() {
@@ -2776,6 +2943,111 @@ class OverlayMacroSettingsView(
         botBox.addView(botDetailCol)
         bodyContainer.addView(botBox)
 
+        val canEverCalibrate = action is ImageAction || action is TextAction || action is com.example.data.VariableAction
+        val existingCal = macro.actionCalibrations[action.id]
+            ?: ActionCalibrationSupport.defaultSpecFor(action)
+            ?: ActionCalibrationSpec(stableKey = action.id)
+        var calEnableCheck: CheckBox? = null
+        var calLabelField: EditText? = null
+        var calAllowImageCheck: CheckBox? = null
+        var calAllowNumberCheck: CheckBox? = null
+        var calAllowRegionCheck: CheckBox? = null
+        var calBoxView: LinearLayout? = null
+        if (canEverCalibrate) {
+            val calBox = LinearLayout(context).apply {
+                orientation = VERTICAL
+                setPadding(dp(8), dp(6), dp(8), dp(6))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#0C2438"))
+                    cornerRadius = dp(8).toFloat()
+                    setStroke(dp(1), Color.parseColor("#0891B2"))
+                }
+                layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(2)
+                    bottomMargin = dp(6)
+                }
+                visibility = if (ActionCalibrationSupport.supportsCalibration(action)) View.VISIBLE else View.GONE
+            }
+            val calDetailCol = LinearLayout(context).apply {
+                orientation = VERTICAL
+                visibility = if (existingCal.enabled) View.VISIBLE else View.GONE
+            }
+            val enableCb = CheckBox(context).apply {
+                text = "🎯 Izinkan Kalibrasi Aksi (Walau Terkunci / .wjm)"
+                isChecked = existingCal.enabled
+                setTextColor(Color.parseColor("#67E8F9"))
+                textSize = 11.2f
+                setOnCheckedChangeListener { _, checked ->
+                    calDetailCol.visibility = if (checked) View.VISIBLE else View.GONE
+                }
+            }
+            val labelEt = EditText(context).apply {
+                hint = if (action is ImageAction) "Label Player (cth: Tombol Serang)" else "Label Player (cth: Minimal Gold)"
+                setText(existingCal.label)
+                setTextColor(Color.WHITE)
+                setHintTextColor(Color.parseColor("#94A3B8"))
+                textSize = 11.2f
+                isSingleLine = true
+                setPadding(dp(8), dp(5), dp(8), dp(5))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#0F172A"))
+                    cornerRadius = dp(6).toFloat()
+                }
+            }
+            calDetailCol.addView(labelEt, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(4) })
+            if (action is ImageAction) {
+                val imgCb = CheckBox(context).apply {
+                    text = "Izinkan ganti / crop gambar target"
+                    isChecked = existingCal.allowReplaceImage
+                    setTextColor(Color.WHITE)
+                    textSize = 10.8f
+                }
+                val regCb = CheckBox(context).apply {
+                    text = "Izinkan atur area scan"
+                    isChecked = existingCal.allowAdjustRegion
+                    setTextColor(Color.WHITE)
+                    textSize = 10.8f
+                }
+                calDetailCol.addView(imgCb)
+                calDetailCol.addView(regCb)
+                calAllowImageCheck = imgCb
+                calAllowRegionCheck = regCb
+            } else if (action is TextAction) {
+                val numCb = CheckBox(context).apply {
+                    text = "Izinkan ubah nilai target angka"
+                    isChecked = existingCal.allowEditNumber
+                    setTextColor(Color.WHITE)
+                    textSize = 10.8f
+                }
+                val regCb = CheckBox(context).apply {
+                    text = "Izinkan atur area baca OCR"
+                    isChecked = existingCal.allowAdjustRegion
+                    setTextColor(Color.WHITE)
+                    textSize = 10.8f
+                }
+                calDetailCol.addView(numCb)
+                calDetailCol.addView(regCb)
+                calAllowNumberCheck = numCb
+                calAllowRegionCheck = regCb
+            } else {
+                calDetailCol.addView(TextView(context).apply {
+                    text = "📐 Pengguna dapat mengatur ulang kotak area baca angka OCR di HP mereka."
+                    setTextColor(Color.parseColor("#94A3B8"))
+                    textSize = 10f
+                })
+            }
+            calBox.addView(enableCb)
+            calBox.addView(calDetailCol)
+            bodyContainer.addView(calBox)
+            calEnableCheck = enableCb
+            calLabelField = labelEt
+            calBoxView = calBox
+        }
+
+        fun updateCalibrationBoxVisible(supported: Boolean) {
+            calBoxView?.visibility = if (supported) View.VISIBLE else View.GONE
+        }
+
         fun saveEdited(transform: (Action) -> Action) {
             val pct = (chanceF.text.toString().toIntOrNull() ?: action.chancePercent).coerceIn(0, 100)
             val intercept = testDraftIntercept
@@ -2798,9 +3070,34 @@ class OverlayMacroSettingsView(
                     active = botActive
                 )
             } else null
-            val updatedMacro = macro
-                .updateAnyAction(action.id) { cur -> transform(cur).withChancePercent(pct) }
+            var savedAction: Action = action
+            val withAction = macro
+                .updateAnyAction(action.id) { cur ->
+                    transform(cur).withChancePercent(pct).also { savedAction = it }
+                }
                 .withActionRemoteControl(action.id, nextRemoteCtrl)
+            val calKind = ActionCalibrationSupport.kindFor(savedAction)
+            val nextCalSpec = if (calKind != null && calEnableCheck?.isChecked == true) {
+                val allowImg = calKind == ActionCalibrationKind.IMAGE && (calAllowImageCheck?.isChecked ?: true)
+                val allowNum = ActionCalibrationSupport.supportsNumberEdit(savedAction) && (calAllowNumberCheck?.isChecked ?: true)
+                val allowReg = if (calKind == ActionCalibrationKind.NUMBER && !ActionCalibrationSupport.supportsNumberEdit(savedAction)) {
+                    true
+                } else {
+                    (calAllowRegionCheck?.isChecked ?: true) || (!allowImg && !allowNum)
+                }
+                existingCal.copy(
+                    enabled = true,
+                    stableKey = existingCal.effectiveStableKey(savedAction.id),
+                    label = calLabelField?.text?.toString()?.trim()?.take(48).orEmpty(),
+                    kind = calKind,
+                    allowReplaceImage = allowImg,
+                    allowEditNumber = allowNum,
+                    allowAdjustRegion = allowReg
+                )
+            } else null
+            val updatedMacro = withAction
+                .withActionCalibration(savedAction, nextCalSpec)
+                .pruneOrphanActionCalibrations()
             macro = updatedMacro
             onUpdateMacro(updatedMacro)
             editingActionId = null
@@ -3701,6 +3998,7 @@ class OverlayMacroSettingsView(
                 fun refreshModeInputs() {
                     queryBox.visibility = if (compareMode.isNumeric) View.GONE else View.VISIBLE
                     numBox.visibility = if (compareMode.isNumeric) View.VISIBLE else View.GONE
+                    updateCalibrationBoxVisible(compareMode.isNumeric)
                     modeBtns.forEach { (m, tv) ->
                         (tv.background as? GradientDrawable)?.setColor(
                             Color.parseColor(if (m == compareMode) "#0284C7" else "#1E293B")
@@ -4619,6 +4917,7 @@ class OverlayMacroSettingsView(
                     pair.forEachIndexed { idx, item ->
                         val tv = makeBtn(item.label, if (item == op) "#7C3AED" else "#1E293B", marginEndDp = 0) {
                             op = item
+                            updateCalibrationBoxVisible(op == com.example.data.VariableOperation.READ_OCR_NUMBER)
                             opBtns.forEach { (k, v) ->
                                 (v.background as? GradientDrawable)?.setColor(Color.parseColor(if (k == op) "#7C3AED" else "#1E293B"))
                             }

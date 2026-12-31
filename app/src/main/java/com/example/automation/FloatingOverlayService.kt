@@ -44,6 +44,7 @@ import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.data.Action
+import com.example.data.ActionCalibrationOverride
 import com.example.data.CheckVariableAction
 import com.example.data.ClickAction
 import com.example.data.ColorAction
@@ -449,6 +450,30 @@ class FloatingOverlayService : Service() {
                     { launchCalibrationAreaPicker(reopenSettings = false) },
                     200L
                 )
+                return START_STICKY
+            }
+            ACTION_CALIBRATE_ACTION_IMAGE -> {
+                val storageKey = intent.getStringExtra(EXTRA_CAL_STORAGE_KEY).orEmpty()
+                val label = intent.getStringExtra(EXTRA_CAL_LABEL).orEmpty()
+                ensureOverlayRunning()
+                if (storageKey.isNotBlank()) {
+                    mainHandler.postDelayed(
+                        { launchActionCalibrationOverlay(storageKey, label, isImageCrop = true, reopenSettings = false) },
+                        200L
+                    )
+                }
+                return START_STICKY
+            }
+            ACTION_CALIBRATE_ACTION_REGION -> {
+                val storageKey = intent.getStringExtra(EXTRA_CAL_STORAGE_KEY).orEmpty()
+                val label = intent.getStringExtra(EXTRA_CAL_LABEL).orEmpty()
+                ensureOverlayRunning()
+                if (storageKey.isNotBlank()) {
+                    mainHandler.postDelayed(
+                        { launchActionCalibrationOverlay(storageKey, label, isImageCrop = false, reopenSettings = false) },
+                        200L
+                    )
+                }
                 return START_STICKY
             }
         }
@@ -1123,6 +1148,14 @@ class FloatingOverlayService : Service() {
                         isRunning = AutomationCoordinator.engineState.value == EngineState.RUNNING
                     )
                 }
+            },
+            onCalibrateActionImage = { storageKey, label ->
+                dismissMacroSettingsPanel()
+                launchActionCalibrationOverlay(storageKey, label, isImageCrop = true, reopenSettings = true)
+            },
+            onCalibrateActionRegion = { storageKey, label ->
+                dismissMacroSettingsPanel()
+                launchActionCalibrationOverlay(storageKey, label, isImageCrop = false, reopenSettings = true)
             },
             onClose = { dismissMacroSettingsPanel() }
         )
@@ -2055,6 +2088,49 @@ class FloatingOverlayService : Service() {
         }
     }
 
+    private fun launchActionCalibrationOverlay(
+        storageKey: String,
+        label: String,
+        isImageCrop: Boolean,
+        reopenSettings: Boolean
+    ) {
+        if (cropOverlayView != null) return
+        if (isOverlayHidden) exitHideButtonsMode()
+        if (!ScreenCaptureService.isCapturing.value) {
+            Toast.makeText(
+                this,
+                if (isImageCrop) "Izinkan tangkap layar untuk crop gambar kalibrasi" else "Izinkan tangkap layar untuk pilih area kalibrasi",
+                Toast.LENGTH_SHORT
+            ).show()
+            ScreenCapturePermissionActivity.request(this) {
+                mainHandler.post { launchActionCalibrationOverlay(storageKey, label, isImageCrop, reopenSettings) }
+            }
+            return
+        }
+
+        serviceScope.launch {
+            val snapshot = captureCleanScreenSnapshot()
+            setOverlayChromeVisibility(View.VISIBLE)
+            applyMarkerVisibility()
+            if (snapshot == null) {
+                Toast.makeText(this@FloatingOverlayService, "Gagal mengambil tangkapan layar. Coba lagi.", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            showCropOverlay(
+                snapshot = snapshot,
+                addToMacro = false,
+                targetActionId = null,
+                overwriteImageName = null,
+                targetFolder = "",
+                regionTargetActionId = null,
+                reopenSettingsActionId = if (reopenSettings) TARGET_REOPEN_SETTINGS_TAB0 else null,
+                actionCalImageStorageKey = if (isImageCrop) storageKey else null,
+                actionCalRegionStorageKey = if (!isImageCrop) storageKey else null,
+                actionCalLabel = label
+            )
+        }
+    }
+
     private fun showCropOverlay(
         snapshot: Bitmap,
         addToMacro: Boolean,
@@ -2063,7 +2139,10 @@ class FloatingOverlayService : Service() {
         targetFolder: String,
         regionTargetActionId: String?,
         reopenSettingsActionId: String?,
-        appendExtraFrame: Boolean = false
+        appendExtraFrame: Boolean = false,
+        actionCalImageStorageKey: String? = null,
+        actionCalRegionStorageKey: String? = null,
+        actionCalLabel: String = ""
     ) {
         dismissCropOverlay()
         cropScreenshot = snapshot
@@ -2072,6 +2151,34 @@ class FloatingOverlayService : Service() {
             screenshot = snapshot,
             onSave = { cropped, rect ->
                 when {
+                    !actionCalImageStorageKey.isNullOrBlank() -> {
+                        store.saveActionCalibrationImage(
+                            storageKey = actionCalImageStorageKey,
+                            bitmap = cropped,
+                            screenWidth = snapshot.width,
+                            screenHeight = snapshot.height
+                        )
+                        cropped.recycle()
+                        val title = actionCalLabel.ifBlank { "Aksi" }
+                        Toast.makeText(this, "🎯 Gambar kalibrasi '$title' disimpan (${rect.width()}×${rect.height()})", Toast.LENGTH_SHORT).show()
+                    }
+                    !actionCalRegionStorageKey.isNullOrBlank() -> {
+                        cropped.recycle()
+                        val region = Region(rect.left, rect.top, rect.right, rect.bottom)
+                        val cur = store.getActionCalibration(actionCalRegionStorageKey) ?: ActionCalibrationOverride()
+                        store.saveActionCalibration(
+                            storageKey = actionCalRegionStorageKey,
+                            override = cur.copy(
+                                enabled = true,
+                                screenWidth = snapshot.width,
+                                screenHeight = snapshot.height,
+                                region = region,
+                                fullScreenRegionOverride = false
+                            )
+                        )
+                        val title = actionCalLabel.ifBlank { "Aksi" }
+                        Toast.makeText(this, "🎯 Area kalibrasi '$title' disimpan (${region.width}×${region.height})", Toast.LENGTH_SHORT).show()
+                    }
                     !regionTargetActionId.isNullOrBlank() -> {
                         cropped.recycle()
                         val region = Region(rect.left, rect.top, rect.right, rect.bottom)
@@ -2120,20 +2227,28 @@ class FloatingOverlayService : Service() {
                     }
                 }
                 dismissCropOverlay()
-                if (reopenSettingsActionId == TARGET_ADD_BANNED_IMAGE) {
-                    showMacroSettingsPanel(initialTab = 3, initialEditActionId = null)
-                } else if (!reopenSettingsActionId.isNullOrBlank()) {
-                    val tabIdx = overlayTabForAction(reopenSettingsActionId)
-                    showMacroSettingsPanel(initialTab = tabIdx, initialEditActionId = reopenSettingsActionId)
+                when {
+                    reopenSettingsActionId == TARGET_REOPEN_SETTINGS_TAB0 ->
+                        showMacroSettingsPanel(initialTab = 0, initialEditActionId = null)
+                    reopenSettingsActionId == TARGET_ADD_BANNED_IMAGE ->
+                        showMacroSettingsPanel(initialTab = 3, initialEditActionId = null)
+                    !reopenSettingsActionId.isNullOrBlank() -> {
+                        val tabIdx = overlayTabForAction(reopenSettingsActionId)
+                        showMacroSettingsPanel(initialTab = tabIdx, initialEditActionId = reopenSettingsActionId)
+                    }
                 }
             },
             onCancel = {
                 dismissCropOverlay()
-                if (reopenSettingsActionId == TARGET_ADD_BANNED_IMAGE) {
-                    showMacroSettingsPanel(initialTab = 3, initialEditActionId = null)
-                } else if (!reopenSettingsActionId.isNullOrBlank()) {
-                    val tabIdx = overlayTabForAction(reopenSettingsActionId)
-                    showMacroSettingsPanel(initialTab = tabIdx, initialEditActionId = reopenSettingsActionId)
+                when {
+                    reopenSettingsActionId == TARGET_REOPEN_SETTINGS_TAB0 ->
+                        showMacroSettingsPanel(initialTab = 0, initialEditActionId = null)
+                    reopenSettingsActionId == TARGET_ADD_BANNED_IMAGE ->
+                        showMacroSettingsPanel(initialTab = 3, initialEditActionId = null)
+                    !reopenSettingsActionId.isNullOrBlank() -> {
+                        val tabIdx = overlayTabForAction(reopenSettingsActionId)
+                        showMacroSettingsPanel(initialTab = tabIdx, initialEditActionId = reopenSettingsActionId)
+                    }
                 }
             }
         )
@@ -3585,11 +3700,16 @@ class FloatingOverlayService : Service() {
         const val ACTION_PICK_TARGET = "com.example.action.PICK_TARGET"
         const val ACTION_PICK_BANNED_COLOR = "com.example.action.PICK_BANNED_COLOR"
         const val ACTION_OPEN_CALIBRATION = "com.example.action.OPEN_CALIBRATION"
+        const val ACTION_CALIBRATE_ACTION_IMAGE = "com.example.action.CALIBRATE_ACTION_IMAGE"
+        const val ACTION_CALIBRATE_ACTION_REGION = "com.example.action.CALIBRATE_ACTION_REGION"
         const val EXTRA_ADD_TO_MACRO = "add_to_macro"
         const val EXTRA_TARGET_ACTION_ID = "target_action_id"
         const val EXTRA_TARGET_FOLDER = "target_folder"
+        const val EXTRA_CAL_STORAGE_KEY = "cal_storage_key"
+        const val EXTRA_CAL_LABEL = "cal_label"
         const val TARGET_ADD_BANNED_IMAGE = "__ADD_BANNED_IMAGE__"
         const val TARGET_ADD_BANNED_COLOR = "__ADD_BANNED_COLOR__"
+        const val TARGET_REOPEN_SETTINGS_TAB0 = "__REOPEN_SETTINGS_TAB0__"
 
         @Volatile
         private var activeInstance: FloatingOverlayService? = null
@@ -3646,6 +3766,28 @@ class FloatingOverlayService : Service() {
                 }
             } catch (t: Throwable) {
                 ExecutionLogBus.error("Gagal membuka Floating Overlay: ${t.message}")
+            }
+        }
+
+        fun startActionCalibration(
+            context: Context,
+            storageKey: String,
+            label: String,
+            isImageCrop: Boolean
+        ) {
+            val intent = Intent(context, FloatingOverlayService::class.java).apply {
+                this.action = if (isImageCrop) ACTION_CALIBRATE_ACTION_IMAGE else ACTION_CALIBRATE_ACTION_REGION
+                putExtra(EXTRA_CAL_STORAGE_KEY, storageKey)
+                putExtra(EXTRA_CAL_LABEL, label)
+            }
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            } catch (t: Throwable) {
+                ExecutionLogBus.error("Gagal membuka kalibrasi overlay: ${t.message}")
             }
         }
 

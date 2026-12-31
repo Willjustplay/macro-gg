@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.graphics.Bitmap
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -80,6 +81,9 @@ import com.example.automation.PickedPixel
 import com.example.data.AccountProfile
 import com.example.data.AccountSwitchMethod
 import com.example.data.Action
+import com.example.data.ActionCalibrationKind
+import com.example.data.ActionCalibrationSpec
+import com.example.data.ActionCalibrationSupport
 import com.example.data.ActionKind
 import com.example.data.BannedImageMode
 import com.example.data.BranchConditionType
@@ -154,12 +158,21 @@ fun ActionEditorSheet(
     existingOtherActionRemoteIds: Set<String> = emptySet(),
     macroRemoteIdHint: String = "",
     onSaveWithRemote: ((Action, com.example.data.ActionRemoteControl?) -> Unit)? = null,
+    actionCalibration: ActionCalibrationSpec? = null,
+    onSaveFull: ((Action, com.example.data.ActionRemoteControl?, ActionCalibrationSpec?) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var draft by remember(action.id) { mutableStateOf(action) }
     var remoteCtrlDraft by remember(action.id, remoteControl) {
         mutableStateOf(remoteControl ?: com.example.data.ActionRemoteControl())
+    }
+    var calibrationDraft by remember(action.id, actionCalibration) {
+        mutableStateOf(
+            actionCalibration
+                ?: ActionCalibrationSupport.defaultSpecFor(action)
+                ?: ActionCalibrationSpec(stableKey = action.id)
+        )
     }
     var recropAsset by remember { mutableStateOf<ImageAsset?>(null) }
 
@@ -1634,6 +1647,16 @@ fun ActionEditorSheet(
                 }
             }
 
+            val calKind = ActionCalibrationSupport.kindFor(draft)
+            if (calKind != null) {
+                ActionCalibrationEditorCard(
+                    action = draft,
+                    kind = calKind,
+                    spec = calibrationDraft,
+                    onUpdate = { calibrationDraft = it }
+                )
+            }
+
             ActionRemoteControlEditorCard(
                 actionKindLabel = draft.kind.label,
                 control = remoteCtrlDraft,
@@ -1651,10 +1674,32 @@ fun ActionEditorSheet(
                     onClick = {
                         val cleanedRemote = remoteCtrlDraft.takeIf { it.enabled && it.normalizedId().isNotEmpty() }
                             ?.copy(remoteId = remoteCtrlDraft.normalizedId())
-                        if (onSaveWithRemote != null) {
-                            onSaveWithRemote(draft, cleanedRemote)
-                        } else {
-                            onSave(draft)
+                        val cleanedCal = ActionCalibrationSupport.kindFor(draft)?.let { k ->
+                            if (!calibrationDraft.enabled) {
+                                null
+                            } else {
+                                val allowImg = k == ActionCalibrationKind.IMAGE && calibrationDraft.allowReplaceImage
+                                val allowNum = ActionCalibrationSupport.supportsNumberEdit(draft) && calibrationDraft.allowEditNumber
+                                val allowReg = if (k == ActionCalibrationKind.NUMBER && !ActionCalibrationSupport.supportsNumberEdit(draft)) {
+                                    true
+                                } else {
+                                    calibrationDraft.allowAdjustRegion || (!allowImg && !allowNum)
+                                }
+                                calibrationDraft.copy(
+                                    enabled = true,
+                                    stableKey = calibrationDraft.effectiveStableKey(draft.id),
+                                    label = calibrationDraft.label.trim(),
+                                    kind = k,
+                                    allowReplaceImage = allowImg,
+                                    allowEditNumber = allowNum,
+                                    allowAdjustRegion = allowReg
+                                )
+                            }
+                        }
+                        when {
+                            onSaveFull != null -> onSaveFull(draft, cleanedRemote, cleanedCal)
+                            onSaveWithRemote != null -> onSaveWithRemote(draft, cleanedRemote)
+                            else -> onSave(draft)
                         }
                     },
                     modifier = Modifier.weight(1.4f)
@@ -2512,4 +2557,189 @@ private fun TrackObjectActionEditor(
         defaultImage = images.firstOrNull()?.name.orEmpty()
     )
 }
+
+@Composable
+private fun ActionCalibrationEditorCard(
+    action: Action,
+    kind: ActionCalibrationKind,
+    spec: ActionCalibrationSpec,
+    onUpdate: (ActionCalibrationSpec) -> Unit
+) {
+    val accent = if (kind == ActionCalibrationKind.IMAGE) Color(0xFF06B6D4) else Color(0xFFF59E0B)
+    val supportsNumber = ActionCalibrationSupport.supportsNumberEdit(action)
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = if (spec.enabled) accent.copy(alpha = 0.12f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f),
+        border = if (spec.enabled) BorderStroke(1.dp, accent.copy(alpha = 0.65f)) else null
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(Modifier.weight(1f).padding(end = 10.dp)) {
+                    Text(
+                        "🎯 Kalibrasi Aksi (Walau Terkunci / .wjm)",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = if (spec.enabled) accent else MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        if (kind == ActionCalibrationKind.IMAGE) {
+                            "Izinkan pengguna mengganti gambar target & area scan di HP mereka tanpa membuka kunci .wjm."
+                        } else if (supportsNumber) {
+                            "Izinkan pengguna mengubah nilai target angka & area baca OCR di HP mereka tanpa membuka kunci .wjm."
+                        } else {
+                            "Izinkan pengguna mengatur ulang kotak area baca angka OCR di HP mereka tanpa membuka kunci .wjm."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = spec.enabled,
+                    onCheckedChange = { checked ->
+                        onUpdate(
+                            spec.copy(
+                                enabled = checked,
+                                stableKey = spec.effectiveStableKey(action.id),
+                                kind = kind,
+                                allowReplaceImage = if (kind == ActionCalibrationKind.IMAGE) {
+                                    spec.allowReplaceImage || !spec.allowAdjustRegion
+                                } else false,
+                                allowEditNumber = if (supportsNumber) {
+                                    spec.allowEditNumber || !spec.allowAdjustRegion
+                                } else false,
+                                allowAdjustRegion = if (!supportsNumber && kind == ActionCalibrationKind.NUMBER) {
+                                    true
+                                } else spec.allowAdjustRegion
+                            )
+                        )
+                    }
+                )
+            }
+
+            if (spec.enabled) {
+                OutlinedTextField(
+                    value = spec.label,
+                    onValueChange = { onUpdate(spec.copy(label = it.take(48))) },
+                    label = { Text("Label di Wjust Player (opsional)") },
+                    placeholder = {
+                        Text(
+                            if (kind == ActionCalibrationKind.IMAGE) "contoh: Tombol Serang / Icon Boss"
+                            else "contoh: Minimal Gold / Batas Energy"
+                        )
+                    },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                if (kind == ActionCalibrationKind.IMAGE) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            "Izinkan ganti / crop gambar target",
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f).padding(end = 8.dp)
+                        )
+                        Switch(
+                            checked = spec.allowReplaceImage,
+                            onCheckedChange = { checked ->
+                                onUpdate(
+                                    spec.copy(
+                                        allowReplaceImage = checked,
+                                        allowAdjustRegion = if (!checked && !spec.allowAdjustRegion) true else spec.allowAdjustRegion
+                                    )
+                                )
+                            }
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            "Izinkan atur area scan di layar",
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f).padding(end = 8.dp)
+                        )
+                        Switch(
+                            checked = spec.allowAdjustRegion,
+                            onCheckedChange = { checked ->
+                                onUpdate(
+                                    spec.copy(
+                                        allowAdjustRegion = checked,
+                                        allowReplaceImage = if (!checked && !spec.allowReplaceImage) true else spec.allowReplaceImage
+                                    )
+                                )
+                            }
+                        )
+                    }
+                } else if (supportsNumber) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            "Izinkan ubah nilai target angka",
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f).padding(end = 8.dp)
+                        )
+                        Switch(
+                            checked = spec.allowEditNumber,
+                            onCheckedChange = { checked ->
+                                onUpdate(
+                                    spec.copy(
+                                        allowEditNumber = checked,
+                                        allowAdjustRegion = if (!checked && !spec.allowAdjustRegion) true else spec.allowAdjustRegion
+                                    )
+                                )
+                            }
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            "Izinkan atur area baca angka OCR",
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f).padding(end = 8.dp)
+                        )
+                        Switch(
+                            checked = spec.allowAdjustRegion,
+                            onCheckedChange = { checked ->
+                                onUpdate(
+                                    spec.copy(
+                                        allowAdjustRegion = checked,
+                                        allowEditNumber = if (!checked && !spec.allowEditNumber) true else spec.allowEditNumber
+                                    )
+                                )
+                            }
+                        )
+                    }
+                } else {
+                    Text(
+                        "📐 Pengguna dapat mengatur ulang area kotak pembacaan angka OCR untuk aksi ini (tidak membocorkan nama variabel atau alur macro).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+    }
+}
+
 

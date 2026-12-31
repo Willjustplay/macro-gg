@@ -126,6 +126,7 @@ private fun WjustMacroApp() {
     val images by viewModel.images.collectAsStateWithLifecycle()
     val imageFolders by viewModel.imageFolders.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val actionCalibrations by viewModel.actionCalibrations.collectAsStateWithLifecycle()
     val permissions by viewModel.permissions.collectAsStateWithLifecycle()
     val syntaxResult by viewModel.syntaxResult.collectAsStateWithLifecycle()
 
@@ -1248,11 +1249,16 @@ private fun WjustMacroApp() {
         val scaleMacro = autoScaleSheetMacroId?.let { id -> macros.firstOrNull { it.id == id } }
         if (scaleMacro != null) {
             val (scaleSw, scaleSh) = screenMetrics()
+            val calibratableItems = remember(scaleMacro, macros) {
+                com.example.data.ActionCalibrationSupport.collectCalibratableItems(scaleMacro, macros)
+            }
             com.example.ui.AutoScaleSettingsSheet(
                 macro = scaleMacro,
                 screenW = scaleSw,
                 screenH = scaleSh,
                 calibration = settings.screenCalibration,
+                calibratableItems = calibratableItems,
+                actionCalibrations = actionCalibrations,
                 onSave = { enabled, srcW, srcH, mode ->
                     viewModel.updateMacroAutoScale(scaleMacro, enabled, srcW, srcH, mode)
                     autoScaleSheetMacroId = null
@@ -1269,6 +1275,37 @@ private fun WjustMacroApp() {
                     launchOverlay(action = FloatingOverlayService.ACTION_OPEN_CALIBRATION)
                 },
                 onDetectNotchInsets = ::readSystemBarInsets,
+                onSaveActionCalibrationNumber = { key, label, num ->
+                    viewModel.saveActionCalibrationNumber(key, label, num, scaleSw, scaleSh)
+                },
+                onToggleActionCalibration = { key, enabled ->
+                    viewModel.setActionCalibrationEnabled(key, enabled)
+                },
+                onResetActionCalibration = { key, label ->
+                    viewModel.resetActionCalibration(key, label)
+                },
+                onLaunchActionCrop = { key, label ->
+                    autoScaleSheetMacroId = null
+                    AutomationCoordinator.selectMacro(scaleMacro)
+                    if (!Settings.canDrawOverlays(context)) {
+                        scope.launch { snackbarHostState.showSnackbar("Aktifkan izin 'Tampilkan di atas aplikasi lain' terlebih dahulu.") }
+                        requestOverlayPermission()
+                    } else {
+                        (context as? Activity)?.moveTaskToBack(true)
+                        FloatingOverlayService.startActionCalibration(context, key, label, isImageCrop = true)
+                    }
+                },
+                onLaunchActionRegion = { key, label ->
+                    autoScaleSheetMacroId = null
+                    AutomationCoordinator.selectMacro(scaleMacro)
+                    if (!Settings.canDrawOverlays(context)) {
+                        scope.launch { snackbarHostState.showSnackbar("Aktifkan izin 'Tampilkan di atas aplikasi lain' terlebih dahulu.") }
+                        requestOverlayPermission()
+                    } else {
+                        (context as? Activity)?.moveTaskToBack(true)
+                        FloatingOverlayService.startActionCalibration(context, key, label, isImageCrop = false)
+                    }
+                },
                 onDismiss = { autoScaleSheetMacroId = null }
             )
         }
